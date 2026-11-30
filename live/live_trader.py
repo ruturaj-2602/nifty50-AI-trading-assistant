@@ -84,6 +84,7 @@ class LiveMarketRunner:
                     self.active_trades[contract] = {
                         "journal_id": t["id"],
                         "contract": contract,
+                        "symbol_token": t.get("symbol_token", ""),
                         "option_type": t["option_type"],
                         "strike": t["strike"],
                         "lots": t["lots"],
@@ -244,36 +245,99 @@ class LiveMarketRunner:
                 return True
         return False
 
-    def _manage_all_active_trades(self, current_bar: Optional[pd.Series] = None, live_spot: Optional[float] = None):
+    def _get_option_token(self, tracker: Dict[str, Any]) -> str:
+        """Returns cached Angel One symbol_token for an option tracker, resolving it if needed."""
+        token = str(tracker.get("symbol_token") or "").strip()
+        if token and token != "0":
+            return token
+        try:
+            from core.option_resolver import RESOLVER
+            contract_info = RESOLVER.get_nearest_contract(tracker["strike"], tracker["option_type"])
+            if contract_info and contract_info.get("token"):
+                token = str(contract_info["token"])
+                tracker["symbol_token"] = token
+                if not tracker.get("contract") and contract_info.get("symbol"):
+                    tracker["contract"] = contract_info["symbol"]
+                return token
+        except Exception:
+            pass
+        return ""
+
+    def _fetch_live_option_ltps(self) -> Dict[str, float]:
+        """Fetches live NFO option LTPs for all active trades and Target-2 shadow trackers."""
+        ltps: Dict[str, float] = {}
+        if not (isinstance(self.broker, AngelOneBroker) and self.broker.is_connected):
+            return ltps
+
+        for contract_key, tracker in list(self.active_trades.items()) + list(self.shadow_targets.items()):
+            if contract_key in ltps:
+                continue
+            token = self._get_option_token(tracker)
+            symbol = tracker.get("contract", contract_key)
+            if token and symbol:
+                try:
+                    opt_ltp = self.broker.get_ltp(symbol=symbol, symbol_token=token, exchange="NFO")
+                    if opt_ltp > 0:
+                        ltps[contract_key] = float(opt_ltp)
+                except Exception:
+                    pass
+        return ltps
+
+    def _manage_all_active_trades(
+        self,
+        current_bar: Optional[pd.Series] = None,
+        live_spot: Optional[float] = None,
+        option_ltps: Optional[Dict[str, float]] = None
+    ):
         """Monitors all open contracts and informational Target-2 shadow trackers."""
+        option_ltps = option_ltps or {}
+
         for contract_key in list(self.active_trades.keys()):
             trade = self.active_trades.get(contract_key)
             if trade is not None:
-                exited = self._manage_live_position(trade, current_bar=current_bar, live_spot=live_spot)
+                exited = self._manage_live_position(
+                    trade,
+                    current_bar=current_bar,
+                    live_spot=live_spot,
+                    option_ltp=option_ltps.get(contract_key)
+                )
                 if exited:
                     self.active_trades.pop(contract_key, None)
 
         # Check closed trades watching for informational Target 2 milestone
         if self.shadow_targets:
             if current_bar is not None:
-                high, low = current_bar['High'], current_bar['Low']
+                high, low = float(current_bar['High']), float(current_bar['Low'])
             elif live_spot is not None:
-                high = low = live_spot
+                high = low = float(live_spot)
             else:
-                return
+                high = low = None
+
             for contract_key in list(self.shadow_targets.keys()):
                 st = self.shadow_targets[contract_key]
                 is_ce = st['option_type'] == "CE"
-                if self.is_square_off_time() or (is_ce and low <= st['entry_spot']) or (not is_ce and high >= st['entry_spot']):
-                    self.shadow_targets.pop(contract_key, None)
-                elif (is_ce and high >= st['spot_target_2']) or (not is_ce and low <= st['spot_target_2']):
-                    console.print(f"[bold cyan]📣 Target 2 Info Hit ({contract_key}): ₹{st['target_premium_2']:.1f}[/bold cyan]")
+                opt_ltp = option_ltps.get(contract_key)
+
+                t2_hit_by_ltp = opt_ltp is not None and opt_ltp >= st['target_premium_2']
+                t2_hit_by_spot = high is not None and (
+                    (is_ce and high >= st['spot_target_2']) or (not is_ce and low <= st['spot_target_2'])
+                )
+                spot_reverted = high is not None and (
+                    (is_ce and low <= st['entry_spot']) or (not is_ce and high >= st['entry_spot'])
+                )
+
+                if t2_hit_by_ltp or t2_hit_by_spot:
+                    hit_note = f"LTP ₹{opt_ltp:.1f}" if t2_hit_by_ltp else f"Spot {st['spot_target_2']:.1f}"
+                    console.print(f"[bold cyan]📣 Target 2 Info Hit ({contract_key}): ₹{st['target_premium_2']:.1f} (via {hit_note})[/bold cyan]")
                     t2_info = format_target2_info_alert(
                         contract=contract_key,
                         entry_premium=st['entry_premium'],
                         target_premium_2=st['target_premium_2']
                     )
                     send_telegram_alert(t2_info)
+                    send_whatsapp_alert(t2_info)
+                    self.shadow_targets.pop(contract_key, None)
+                elif self.is_square_off_time() or spot_reverted:
                     self.shadow_targets.pop(contract_key, None)
 
     def evaluate_new_bar(self, df_ind: pd.DataFrame):
@@ -315,7 +379,8 @@ class LiveMarketRunner:
 
         # 1. Manage all currently active trades & Target-2 info trackers (only against fresh live bars)
         if is_fresh_candle and (self.active_trades or self.shadow_targets):
-            self._manage_all_active_trades(current_bar=latest_bar)
+            option_ltps = self._fetch_live_option_ltps()
+            self._manage_all_active_trades(current_bar=latest_bar, option_ltps=option_ltps)
 
         # Guard against stale/non-today bars so an outdated candle never triggers an entry
         if not is_fresh_candle:
@@ -424,6 +489,7 @@ class LiveMarketRunner:
                 # Always record into persistent trade journal & active tracker whenever an alert is sent
                 trade_payload = {
                     "contract": advisory['contract'],
+                    "symbol_token": advisory.get('symbol_token', ''),
                     "option_type": advisory['option_type'],
                     "strike": advisory['strike'],
                     "lots": lots,
@@ -459,6 +525,7 @@ class LiveMarketRunner:
                 self.active_trades[advisory['contract']] = {
                     "journal_id": journal_id,
                     "contract": advisory['contract'],
+                    "symbol_token": advisory.get('symbol_token', ''),
                     "option_type": advisory['option_type'],
                     "strike": advisory['strike'],
                     "lots": lots,
@@ -479,21 +546,23 @@ class LiveMarketRunner:
         self,
         trade: Dict[str, Any],
         current_bar: Optional[pd.Series] = None,
-        live_spot: Optional[float] = None
+        live_spot: Optional[float] = None,
+        option_ltp: Optional[float] = None
     ) -> bool:
         """Monitors an active trade against SL, Target 1, Target 2, and 15:15 IST cutoff. Returns True if exited."""
         if trade is None:
             return False
 
         if current_bar is not None:
-            spot = current_bar['Close']
-            high = current_bar['High']
-            low = current_bar['Low']
+            high = float(current_bar['High'])
+            low = float(current_bar['Low'])
         elif live_spot is not None:
-            spot = live_spot
-            high = live_spot
-            low = live_spot
+            high = low = float(live_spot)
         else:
+            high = low = None
+
+        opt_ltp = float(option_ltp) if (option_ltp is not None and option_ltp > 0) else None
+        if high is None and opt_ltp is None and not self.is_square_off_time():
             return False
 
         is_ce = trade['option_type'] == "CE"
@@ -501,66 +570,74 @@ class LiveMarketRunner:
         exit_triggered = False
         exit_reason = ""
         exit_alert_msg = ""
+        exit_premium_used = trade['entry_premium']
 
         # 1. Mandatory 15:15 IST Square-off
         if self.is_square_off_time():
             exit_triggered = True
             exit_reason = "15:15 IST Mandatory Intraday Square-off"
+            exit_premium_used = round(opt_ltp, 1) if opt_ltp is not None else trade['entry_premium']
             exit_alert_msg = format_time_squareoff_alert(
                 contract=trade['contract'],
                 entry_premium=trade['entry_premium'],
-                exit_premium=trade['entry_premium'],
+                exit_premium=exit_premium_used,
                 quantity=trade['quantity']
             )
 
-        # 2. Stop Loss Check
-        elif (is_ce and low <= trade['spot_sl']) or (not is_ce and high >= trade['spot_sl']):
-            exit_triggered = True
-            was_trailed = trade.get('sl_trailed', False)
-            exit_reason = "Stop Loss Hit (Trailed to Breakeven)" if was_trailed else f"Hard Stop Loss Hit (Spot {trade['spot_sl']:.1f})"
-            exit_premium = trade['entry_premium'] if was_trailed else trade['sl_premium']
-            exit_alert_msg = format_stoploss_alert(
-                contract=trade['contract'],
-                entry_premium=trade['entry_premium'],
-                sl_premium=exit_premium,
-                lots=trade['lots'],
-                quantity=trade['quantity'],
-                was_trailed=was_trailed
+        # 2. Stop Loss Check (either real Option LTP or Spot level)
+        else:
+            sl_hit_by_ltp = opt_ltp is not None and opt_ltp <= trade['sl_premium']
+            sl_hit_by_spot = high is not None and (
+                (is_ce and low <= trade['spot_sl']) or (not is_ce and high >= trade['spot_sl'])
+            )
+            t1_hit_by_ltp = opt_ltp is not None and opt_ltp >= trade['target_premium']
+            t1_hit_by_spot = high is not None and (
+                (is_ce and high >= trade['spot_target']) or (not is_ce and low <= trade['spot_target'])
             )
 
-        # 3. Target 1 Check — Single-lot mode books 100% profit & closes position immediately
-        elif (is_ce and high >= trade['spot_target']) or (not is_ce and low <= trade['spot_target']):
-            exit_triggered = True
-            exit_reason = f"Target 1 Hit (Full Profit Booked @ Spot {trade['spot_target']:.1f})"
-            exit_alert_msg = format_target1_alert(
-                contract=trade['contract'],
-                entry_premium=trade['entry_premium'],
-                target_premium=trade['target_premium'],
-                lots=trade['lots'],
-                quantity=trade['quantity']
-            )
-            # Keep lightweight shadow watch so user still gets an FYI alert if Target 2 hits
-            self.shadow_targets[trade['contract']] = {
-                "option_type": trade['option_type'],
-                "entry_spot": trade['entry_spot'],
-                "spot_target_2": trade['spot_target_2'],
-                "entry_premium": trade['entry_premium'],
-                "target_premium_2": trade['target_premium_2']
-            }
+            if sl_hit_by_ltp or sl_hit_by_spot:
+                exit_triggered = True
+                was_trailed = trade.get('sl_trailed', False)
+                trigger_src = f"Option LTP ₹{opt_ltp:.1f}" if sl_hit_by_ltp else f"Spot {trade['spot_sl']:.1f}"
+                exit_reason = "Stop Loss Hit (Trailed to Breakeven)" if was_trailed else f"Hard Stop Loss Hit ({trigger_src})"
+                exit_premium_used = trade['entry_premium'] if was_trailed else trade['sl_premium']
+                exit_alert_msg = format_stoploss_alert(
+                    contract=trade['contract'],
+                    entry_premium=trade['entry_premium'],
+                    sl_premium=exit_premium_used,
+                    lots=trade['lots'],
+                    quantity=trade['quantity'],
+                    was_trailed=was_trailed
+                )
+
+            # 3. Target 1 Check — Single-lot mode books 100% profit & closes position immediately
+            elif t1_hit_by_ltp or t1_hit_by_spot:
+                exit_triggered = True
+                trigger_src = f"Option LTP ₹{opt_ltp:.1f}" if t1_hit_by_ltp else f"Spot {trade['spot_target']:.1f}"
+                exit_reason = f"Target 1 Hit (Full Profit Booked @ {trigger_src})"
+                exit_premium_used = trade['target_premium']
+                exit_alert_msg = format_target1_alert(
+                    contract=trade['contract'],
+                    entry_premium=trade['entry_premium'],
+                    target_premium=trade['target_premium'],
+                    lots=trade['lots'],
+                    quantity=trade['quantity']
+                )
+                # Keep lightweight shadow watch so user still gets an FYI alert if Target 2 hits
+                self.shadow_targets[trade['contract']] = {
+                    "contract": trade['contract'],
+                    "symbol_token": trade.get('symbol_token', ''),
+                    "strike": trade['strike'],
+                    "option_type": trade['option_type'],
+                    "entry_spot": trade['entry_spot'],
+                    "spot_target_2": trade['spot_target_2'],
+                    "entry_premium": trade['entry_premium'],
+                    "target_premium_2": trade['target_premium_2']
+                }
 
         # Execute Exit if triggered
         if exit_triggered:
             console.print(f"[bold red]🔔 EXIT TRIGGERED ({trade['contract']}): {exit_reason}[/bold red]")
-            if "Target 2" in exit_reason:
-                exit_premium_used = trade['target_premium_2']
-            elif "Target 1" in exit_reason:
-                exit_premium_used = trade['target_premium']
-            elif trade.get('sl_trailed') and "Stop Loss" in exit_reason:
-                exit_premium_used = trade['entry_premium']
-            elif "Square-off" in exit_reason:
-                exit_premium_used = trade['entry_premium']
-            else:
-                exit_premium_used = trade['sl_premium']
             if trade.get('journal_id'):
                 self.journal.record_exit(trade['journal_id'], exit_premium_used, exit_reason)
             if self.auto_trade:
@@ -610,20 +687,28 @@ class LiveMarketRunner:
 
         try:
             while True:
-                # EOD Report Trigger (at or after 15:30 IST)
+                # EOD Report Trigger & Clean Auto-Shutdown (at or after 15:30 IST)
                 now_t = datetime.now().time()
-                if now_t >= dtime(15, 30) and not self.eod_report_sent:
-                    self.send_and_save_eod_summary()
-                    self.eod_report_sent = True
+                if now_t >= dtime(15, 30):
+                    if self.active_trades:
+                        option_ltps = self._fetch_live_option_ltps()
+                        self._manage_all_active_trades(option_ltps=option_ltps)
+                    if not self.eod_report_sent:
+                        self.send_and_save_eod_summary()
+                        self.eod_report_sent = True
+                    console.print("[bold cyan]⏹ Market closed (15:30 IST). Live scanner stopping automatically.[/bold cyan]")
+                    break
 
-                # Real-time position & Target-2 info tracking between 5m bars using lightweight LTP
+                # Real-time position & Target-2 info tracking between 5m bars using lightweight Spot + Option LTP
                 if (self.active_trades or self.shadow_targets) and isinstance(self.broker, AngelOneBroker) and self.broker.is_connected:
                     try:
                         spot_ltp = self.broker.get_ltp("Nifty 50", "99926000", "NSE")
-                        if spot_ltp > 0:
-                            self._manage_all_active_trades(live_spot=spot_ltp)
+                        spot_arg = spot_ltp if spot_ltp > 0 else None
                     except Exception:
-                        pass
+                        spot_arg = None
+                    option_ltps = self._fetch_live_option_ltps()
+                    if spot_arg is not None or option_ltps:
+                        self._manage_all_active_trades(live_spot=spot_arg, option_ltps=option_ltps)
 
                 df = self.fetch_live_feed()
                 df_ind = add_all_indicators(df)

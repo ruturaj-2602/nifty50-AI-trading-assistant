@@ -40,6 +40,7 @@ class TradeJournal:
         entry_record = {
             "id": trade_id,
             "contract": trade_data.get("contract", "NIFTY"),
+            "symbol_token": trade_data.get("symbol_token", ""),
             "option_type": trade_data.get("option_type", "PE"),
             "strike": trade_data.get("strike", 0),
             "lots": trade_data.get("lots", 1),
