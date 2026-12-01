@@ -32,7 +32,7 @@ class RiskManager:
 
     def can_take_trade(self) -> Tuple[bool, str]:
         """Check if daily circuit breakers or trade limits are breached."""
-        if self.daily_trade_count >= RISK.max_trades_per_day:
+        if RISK.max_trades_per_day is not None and RISK.max_trades_per_day > 0 and self.daily_trade_count >= RISK.max_trades_per_day:
             return False, f"Max daily trade limit ({RISK.max_trades_per_day}) reached."
         if self.daily_pnl <= -abs(RISK.max_daily_loss):
             return False, f"Daily max loss circuit breaker (-₹{abs(RISK.max_daily_loss)}) hit. Trading halted for day."

@@ -75,10 +75,17 @@ class LiveMarketRunner:
         from core.trade_journal import TradeJournal
         self.journal = TradeJournal()
         self.eod_report_sent = False
+        self._cached_expiry_for_date = None
+        self._cached_expiry_date = None
 
-        # Restore any OPEN trades from today's journal to prevent duplicate contract signals across restarts
+        self.risk_manager.reset_daily_metrics_if_new_day(datetime.now().date())
+
+        # Restore today's journal state: replay CLOSED PnL into RiskManager and track OPEN trades
         for t in self.journal.trades:
-            if t.get("status") == "OPEN":
+            status = t.get("status")
+            if status == "CLOSED":
+                self.risk_manager.update_capital(float(t.get("net_pnl", 0.0)))
+            elif status == "OPEN":
                 contract = t.get("contract")
                 if contract:
                     self.active_trades[contract] = {
@@ -141,8 +148,8 @@ class LiveMarketRunner:
                     last_dt = pd.to_datetime(self.last_candle_time)
                     if hasattr(last_dt, 'tz_localize') and last_dt.tzinfo is None:
                         last_dt = last_dt.tz_localize("Asia/Kolkata")
-                    # last_candle_time is the last CLOSED bar; next bar closes 10m + 5s after last_dt's open
-                    next_bar_ts = max(self.next_bar_close_ts, last_dt.timestamp() + 605)
+                    # last_candle_time is the last CLOSED bar; fetch 8s after next close to avoid :00/:05 spikes
+                    next_bar_ts = max(self.next_bar_close_ts, last_dt.timestamp() + 608)
                     if now_ts < next_bar_ts:
                         return self.cached_candles
                 except Exception:
@@ -218,11 +225,14 @@ class LiveMarketRunner:
                     self.today_synced = True
                     return self.cached_candles
                 elif self.cached_candles is not None:
+                    # Short 8s retry backoff if API returned empty/non-ok status instead of 60s lockout
+                    self.last_fetch_ts = time.time() - 52.0
                     return self.cached_candles
             except Exception as e:
-                self.last_fetch_ts = time.time()
+                # Short 8s retry backoff on transient rate-limit/network errors (avoids 60s multi-minute delays)
+                self.last_fetch_ts = time.time() - 52.0
                 if self.cached_candles is not None:
-                    console.print(f"[yellow]Notice: Could not refresh today's candle bar yet ({e}). Will retry shortly.[/yellow]")
+                    console.print(f"[yellow]Notice: Could not refresh today's candle bar yet ({e}). Retrying in ~8s.[/yellow]")
                     return self.cached_candles
                 console.print(f"[yellow]Angel One live feed fallback ({e}), checking Yahoo Finance...[/yellow]")
 
@@ -340,6 +350,60 @@ class LiveMarketRunner:
                 elif self.is_square_off_time() or spot_reverted:
                     self.shadow_targets.pop(contract_key, None)
 
+    def _get_nearest_expiry_date(self, ref_date, spot: float = 25000.0):
+        """Resolves the nearest weekly NIFTY option expiry date from NFO instrument master."""
+        if self._cached_expiry_for_date == ref_date and self._cached_expiry_date is not None:
+            return self._cached_expiry_date
+
+        expiry_date = None
+        try:
+            from core.option_resolver import RESOLVER
+            atm_strike = int(round(spot / MARKET.strike_gap) * MARKET.strike_gap)
+            for opt_t in ("CE", "PE"):
+                info = RESOLVER.get_nearest_contract(atm_strike, opt_t)
+                if info and info.get("expiry"):
+                    exp = datetime.strptime(info["expiry"], "%d%b%Y").date()
+                    if exp >= ref_date:
+                        expiry_date = exp
+                        break
+        except Exception:
+            pass
+
+        if expiry_date is None:
+            # Fallback to Tuesday weekly expiry (NSE NIFTY weekly expiry)
+            days_to_tue = (1 - ref_date.weekday()) % 7
+            from datetime import timedelta
+            expiry_date = ref_date + timedelta(days=days_to_tue)
+
+        self._cached_expiry_for_date = ref_date
+        self._cached_expiry_date = expiry_date
+        return expiry_date
+
+    def _get_closed_15m_supertrend(self, df_ind: pd.DataFrame, now_dt: datetime) -> Optional[int]:
+        """Computes SuperTrend direction on the most recent COMPLETED 15-minute bar."""
+        try:
+            ohlcv = df_ind[['Open', 'High', 'Low', 'Close', 'Volume']].resample("15min").agg({
+                'Open': 'first',
+                'High': 'max',
+                'Low': 'min',
+                'Close': 'last',
+                'Volume': 'sum'
+            }).dropna()
+            if len(ohlcv) < 15:
+                return None
+            df_15_ind = add_all_indicators(ohlcv)
+            now_ts = pd.Timestamp(now_dt)
+            if df_15_ind.index.tz is not None and now_ts.tzinfo is None:
+                now_ts = now_ts.tz_localize(df_15_ind.index.tz)
+            elif df_15_ind.index.tz is None and now_ts.tzinfo is not None:
+                now_ts = now_ts.tz_localize(None)
+            closed_15m = df_15_ind[df_15_ind.index <= (now_ts - pd.Timedelta(seconds=895))]
+            if closed_15m.empty:
+                return None
+            return int(closed_15m.iloc[-1]['SuperTrend_Dir'])
+        except Exception:
+            return None
+
     def evaluate_new_bar(self, df_ind: pd.DataFrame):
         """Processes the most recent completed 5-minute bar."""
         df_feat = engineer_features(df_ind).dropna()
@@ -349,22 +413,24 @@ class LiveMarketRunner:
         latest_bar = df_feat.iloc[-1]
         candle_time = df_feat.index[-1]
         now_dt = datetime.now(candle_time.tzinfo) if getattr(candle_time, "tzinfo", None) is not None else datetime.now()
+        self.risk_manager.reset_daily_metrics_if_new_day(now_dt.date())
 
         # Never trigger signals on an unclosed, still-forming 5m bar:
         # If the trailing bar is < 295s old today, evaluate the most recently COMPLETED bar (iloc[-2]) instead.
         if candle_time.date() == now_dt.date() and 0 <= (now_dt - candle_time).total_seconds() < 295 and len(df_feat) >= 2:
-            self.next_bar_close_ts = candle_time.timestamp() + 305
+            self.next_bar_close_ts = candle_time.timestamp() + 308
             latest_bar = df_feat.iloc[-2]
             candle_time = df_feat.index[-2]
         else:
-            self.next_bar_close_ts = candle_time.timestamp() + 605
+            self.next_bar_close_ts = candle_time.timestamp() + 608
 
         if candle_time == self.last_candle_time:
             return # Already evaluated this bar
         self.last_candle_time = candle_time
 
+        bar_age_sec = (now_dt - candle_time).total_seconds()
         is_today_candle = candle_time.date() == now_dt.date()
-        is_fresh_candle = is_today_candle and abs((now_dt - candle_time).total_seconds()) <= 900
+        is_fresh_candle = is_today_candle and abs(bar_age_sec) <= 900
 
         # Startup baseline sync: do NOT fire an immediate trade on the initial historical/startup bar
         if not self.startup_synced:
@@ -387,8 +453,22 @@ class LiveMarketRunner:
             console.print(f"[yellow]Skipping signal scan: candle {candle_time.strftime('%Y-%m-%d %H:%M')} is stale or not from today's live session.[/yellow]")
             return
 
+        # Stale-bar entry rejection: reject entries > 90s past 5m bar close (300s bar + 90s grace = 390s)
+        if bar_age_sec > 390:
+            delay_past_close = int(bar_age_sec - 300)
+            console.print(f"[yellow]Entry skipped: Bar {candle_time.strftime('%H:%M')} arrived {delay_past_close}s past close (> 90s stale-bar guard).[/yellow]")
+            return
+
         # 2. Check entry timing filter
         if not self.is_entry_allowed():
+            return
+
+        # 0-DTE Expiry Day lunch-hour chop guard (11:30 - 13:15 IST)
+        spot_close = float(latest_bar['Close'])
+        expiry_date = self._get_nearest_expiry_date(now_dt.date(), spot=spot_close)
+        is_zero_dte = (expiry_date == now_dt.date())
+        if is_zero_dte and dtime(11, 30) <= now_dt.time() <= dtime(13, 15):
+            console.print("[dim]Entry skipped: 0-DTE expiry lunch chop window (11:30-13:15 IST).[/dim]")
             return
 
         # 3. Check Risk Manager Circuit Breakers
@@ -397,10 +477,15 @@ class LiveMarketRunner:
             console.print(f"[yellow]Trade Skipped: {reason}[/yellow]")
             return
 
-        # 4. Evaluate Technical + ML Confluence
-        spot_close = float(latest_bar['Close'])
+        # 4. Evaluate Technical + Multi-Timeframe + ML Confluence
+        adx_val = float(latest_bar.get('ADX', 0.0))
+        if adx_val < STRATEGY.adx_threshold:
+            console.print(f"[dim]Entry skipped: ADX {adx_val:.1f} < {STRATEGY.adx_threshold:.1f} (sideways/chop).[/dim]")
+            return
+
         vwap = float(latest_bar['VWAP'])
         supertrend_dir = latest_bar['SuperTrend_Dir']
+        st_15m = self._get_closed_15m_supertrend(df_ind, now_dt)
 
         pred = self.classifier.predict(latest_bar)
         bull_prob = pred['bull_prob']
@@ -408,9 +493,15 @@ class LiveMarketRunner:
 
         signal = None
         if spot_close >= vwap and supertrend_dir == 1 and bull_prob >= self.classifier.confidence_threshold:
-            signal = "BUY_CE"
+            if st_15m is not None and st_15m != 1:
+                console.print(f"[dim]Bullish 5m signal skipped: 15m SuperTrend is bearish ({st_15m}).[/dim]")
+            else:
+                signal = "BUY_CE"
         elif spot_close <= vwap and supertrend_dir == -1 and bear_prob >= self.classifier.confidence_threshold:
-            signal = "BUY_PE"
+            if st_15m is not None and st_15m != -1:
+                console.print(f"[dim]Bearish 5m signal skipped: 15m SuperTrend is bullish ({st_15m}).[/dim]")
+            else:
+                signal = "BUY_PE"
 
         if signal:
             # Verify live spot anchor so entry_spot/SL cannot diverge from real-time feed
@@ -441,9 +532,9 @@ class LiveMarketRunner:
             candle_dict['Close'] = entry_spot
             candle_dict['time_str'] = datetime.now().strftime("%H:%M IST")
             
-            # Days to Thursday weekly expiry (calibrated for real trading-day DTE)
-            days_to_thursday = (3 - datetime.now().weekday()) % 7
-            dte = max(days_to_thursday * 0.4 + 0.1, 0.15)
+            # Days to nearest weekly expiry (calibrated for real trading-day DTE)
+            days_to_expiry = max((expiry_date - now_dt.date()).days, 0)
+            dte = max(days_to_expiry * 0.4 + 0.1, 0.15)
 
             advisory = self.analyst.analyze_setup(
                 current_candle=candle_dict,
@@ -638,8 +729,19 @@ class LiveMarketRunner:
         # Execute Exit if triggered
         if exit_triggered:
             console.print(f"[bold red]🔔 EXIT TRIGGERED ({trade['contract']}): {exit_reason}[/bold red]")
+            closed_net_pnl = None
             if trade.get('journal_id'):
                 self.journal.record_exit(trade['journal_id'], exit_premium_used, exit_reason)
+                for jt in self.journal.trades:
+                    if jt.get("id") == trade['journal_id']:
+                        closed_net_pnl = float(jt.get("net_pnl", 0.0))
+                        break
+            if closed_net_pnl is None:
+                gross = (exit_premium_used - trade['entry_premium']) * trade['quantity']
+                costs = self.risk_manager.calculate_costs(trade['entry_premium'], exit_premium_used, trade['quantity'])
+                closed_net_pnl = gross - costs['total_costs']
+            self.risk_manager.update_capital(closed_net_pnl)
+
             if self.auto_trade:
                 res = self.broker.place_order(trade['contract'], "SELL", trade['quantity'], price=exit_premium_used)
                 console.print(f"[yellow]{res.message}[/yellow]")
@@ -709,6 +811,8 @@ class LiveMarketRunner:
                     option_ltps = self._fetch_live_option_ltps()
                     if spot_arg is not None or option_ltps:
                         self._manage_all_active_trades(live_spot=spot_arg, option_ltps=option_ltps)
+                    # Brief spacing before fetch_live_feed() so LTP + getCandleData don't hit Angel One back-to-back
+                    time.sleep(0.5)
 
                 df = self.fetch_live_feed()
                 df_ind = add_all_indicators(df)

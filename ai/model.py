@@ -90,7 +90,7 @@ class IntradaySignalClassifier:
         self.is_trained = False
         self.feature_names = FEATURE_COLUMNS
 
-    def train(self, df: pd.DataFrame, sl_atr_mult: float = 1.0, tp_atr_mult: float = 1.2):
+    def train(self, df: pd.DataFrame, sl_atr_mult: float = 1.0, tp_atr_mult: float = 1.2, train_ratio: float = 0.8):
         """
         Trains bullish and bearish directional classifiers using walk-forward data.
         """
@@ -102,8 +102,8 @@ class IntradaySignalClassifier:
         y_bull = bull_labels.loc[valid_mask].astype(int).values
         y_bear = bear_labels.loc[valid_mask].astype(int).values
         
-        # 80/20 Chronological Split
-        split_idx = int(len(X) * 0.8)
+        # Chronological split (default 80% for validation holdout, 1.0 for full production retrain)
+        split_idx = len(X) if train_ratio >= 1.0 else max(1, int(len(X) * train_ratio))
         X_train = X[:split_idx]
         y_bull_train = y_bull[:split_idx]
         y_bear_train = y_bear[:split_idx]

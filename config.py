@@ -4,7 +4,7 @@ Configured specifically for NSE NIFTY 50 Index Options.
 """
 import os
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Optional
 
 def load_dotenv(env_path: str = ".env"):
     """Loads key-value pairs from .env into os.environ."""
@@ -56,7 +56,7 @@ class StrategyConfig:
     supertrend_period: int = 10
     supertrend_multiplier: float = 2.5
     adx_period: int = 14
-    adx_threshold: float = 20.0        # Trend strength threshold
+    adx_threshold: float = 18.0        # Trend strength threshold (blocks low-ADX chop)
     bb_period: int = 20
     bb_std: float = 2.0
     orb_minutes: int = 15              # Opening range breakout duration
@@ -80,7 +80,7 @@ class RiskConfig:
     capital: float = 15000.0               # ₹15,000 user specified capital
     fixed_lots: int = 1                    # Strict 1 lot (25 shares) trading
     max_capital_per_trade: float = 12000.0 # Max capital committed per trade
-    max_trades_per_day: int = 2            # 2 quality trades per day to avoid overtrading
+    max_trades_per_day: Optional[int] = None # Unlimited trades per day (None or <=0 disables cap)
     max_daily_loss: float = 1500.0         # Circuit breaker for day (10% of capital)
     target_risk_per_trade: float = 800.0   # Max risk per trade (~32 pts on 1 lot)
     trailing_sl_trigger_r: float = 1.0     # Move to breakeven when profit reaches 1R
