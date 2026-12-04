@@ -20,6 +20,7 @@ from ai.analyst import AIAnalyst
 from brokers.base_broker import BaseBroker, PaperBroker
 from brokers.angelone_adapter import AngelOneBroker
 from ui.cli_view import display_signal_card, console
+from live.strategy_arena import StrategyArena, compute_closed_15m_supertrend
 from live.notifier import (
     format_telegram_alert,
     format_target1_alert,
@@ -74,6 +75,7 @@ class LiveMarketRunner:
         self.today_synced = False
         from core.trade_journal import TradeJournal
         self.journal = TradeJournal()
+        self.arena = StrategyArena()
         self.eod_report_sent = False
         self._cached_expiry_for_date = None
         self._cached_expiry_date = None
@@ -274,12 +276,17 @@ class LiveMarketRunner:
         return ""
 
     def _fetch_live_option_ltps(self) -> Dict[str, float]:
-        """Fetches live NFO option LTPs for all active trades and Target-2 shadow trackers."""
+        """Fetches live NFO option LTPs for all active trades, Target-2 trackers, and Strategy Arena shadow trades."""
         ltps: Dict[str, float] = {}
         if not (isinstance(self.broker, AngelOneBroker) and self.broker.is_connected):
             return ltps
 
-        for contract_key, tracker in list(self.active_trades.items()) + list(self.shadow_targets.items()):
+        all_trackers = (
+            list(self.active_trades.items())
+            + list(self.shadow_targets.items())
+            + [(t["contract"], t) for t in self.arena.get_open_trackers() if t.get("contract")]
+        )
+        for contract_key, tracker in all_trackers:
             if contract_key in ltps:
                 continue
             token = self._get_option_token(tracker)
@@ -350,6 +357,15 @@ class LiveMarketRunner:
                 elif self.is_square_off_time() or spot_reverted:
                     self.shadow_targets.pop(contract_key, None)
 
+        arena_exits = self.arena.on_tick(
+            current_bar=current_bar,
+            live_spot=live_spot,
+            option_ltps=option_ltps,
+            is_square_off=self.is_square_off_time(),
+        )
+        for msg in arena_exits:
+            console.print(f"[dim][Arena Exit] {msg}[/dim]")
+
     def _get_nearest_expiry_date(self, ref_date, spot: float = 25000.0):
         """Resolves the nearest weekly NIFTY option expiry date from NFO instrument master."""
         if self._cached_expiry_for_date == ref_date and self._cached_expiry_date is not None:
@@ -378,31 +394,6 @@ class LiveMarketRunner:
         self._cached_expiry_for_date = ref_date
         self._cached_expiry_date = expiry_date
         return expiry_date
-
-    def _get_closed_15m_supertrend(self, df_ind: pd.DataFrame, now_dt: datetime) -> Optional[int]:
-        """Computes SuperTrend direction on the most recent COMPLETED 15-minute bar."""
-        try:
-            ohlcv = df_ind[['Open', 'High', 'Low', 'Close', 'Volume']].resample("15min").agg({
-                'Open': 'first',
-                'High': 'max',
-                'Low': 'min',
-                'Close': 'last',
-                'Volume': 'sum'
-            }).dropna()
-            if len(ohlcv) < 15:
-                return None
-            df_15_ind = add_all_indicators(ohlcv)
-            now_ts = pd.Timestamp(now_dt)
-            if df_15_ind.index.tz is not None and now_ts.tzinfo is None:
-                now_ts = now_ts.tz_localize(df_15_ind.index.tz)
-            elif df_15_ind.index.tz is None and now_ts.tzinfo is not None:
-                now_ts = now_ts.tz_localize(None)
-            closed_15m = df_15_ind[df_15_ind.index <= (now_ts - pd.Timedelta(seconds=895))]
-            if closed_15m.empty:
-                return None
-            return int(closed_15m.iloc[-1]['SuperTrend_Dir'])
-        except Exception:
-            return None
 
     def evaluate_new_bar(self, df_ind: pd.DataFrame):
         """Processes the most recent completed 5-minute bar."""
@@ -443,8 +434,8 @@ class LiveMarketRunner:
 
         console.print(f"[dim][{datetime.now().strftime('%H:%M:%S')}] New 5m Bar ({candle_time.strftime('%H:%M')}): ₹{latest_bar['Close']:,.1f} (VWAP: ₹{latest_bar['VWAP']:,.1f})[/dim]")
 
-        # 1. Manage all currently active trades & Target-2 info trackers (only against fresh live bars)
-        if is_fresh_candle and (self.active_trades or self.shadow_targets):
+        # 1. Manage all currently active trades, Target-2 trackers, and Strategy Arena shadow trades
+        if is_fresh_candle and (self.active_trades or self.shadow_targets or self.arena.get_open_trackers()):
             option_ltps = self._fetch_live_option_ltps()
             self._manage_all_active_trades(current_bar=latest_bar, option_ltps=option_ltps)
 
@@ -463,10 +454,34 @@ class LiveMarketRunner:
         if not self.is_entry_allowed():
             return
 
-        # 0-DTE Expiry Day lunch-hour chop guard (11:30 - 13:15 IST)
         spot_close = float(latest_bar['Close'])
         expiry_date = self._get_nearest_expiry_date(now_dt.date(), spot=spot_close)
         is_zero_dte = (expiry_date == now_dt.date())
+        days_to_expiry = max((expiry_date - now_dt.date()).days, 0)
+        dte = max(days_to_expiry * 0.4 + 0.1, 0.15)
+
+        pred = self.classifier.predict(latest_bar)
+        bull_prob = pred['bull_prob']
+        bear_prob = pred['bear_prob']
+
+        # Parallel shadow evaluation across all candidate strategies (no extra real orders/alerts)
+        st_15m = compute_closed_15m_supertrend(df_ind.loc[:candle_time], now_dt)
+        arena_logs = self.arena.on_bar(
+            bar=latest_bar,
+            now_dt=now_dt,
+            bull_prob=bull_prob,
+            bear_prob=bear_prob,
+            st_15m=st_15m,
+            is_zero_dte=is_zero_dte,
+            dte_days=dte,
+            entry_spot=spot_close,
+            analyst=self.analyst,
+            broker=self.broker,
+        )
+        for msg in arena_logs:
+            console.print(f"[dim][Arena Entry] {msg}[/dim]")
+
+        # 0-DTE Expiry Day lunch-hour chop guard (11:30 - 13:15 IST)
         if is_zero_dte and dtime(11, 30) <= now_dt.time() <= dtime(13, 15):
             console.print("[dim]Entry skipped: 0-DTE expiry lunch chop window (11:30-13:15 IST).[/dim]")
             return
@@ -477,29 +492,25 @@ class LiveMarketRunner:
             console.print(f"[yellow]Trade Skipped: {reason}[/yellow]")
             return
 
-        # 4. Evaluate Technical + Multi-Timeframe + ML Confluence
+        # 4. Evaluate Technical + ML Confluence (Primary Core Strategy)
         adx_val = float(latest_bar.get('ADX', 0.0))
-        if adx_val < STRATEGY.adx_threshold:
-            console.print(f"[dim]Entry skipped: ADX {adx_val:.1f} < {STRATEGY.adx_threshold:.1f} (sideways/chop).[/dim]")
-            return
-
         vwap = float(latest_bar['VWAP'])
+        rsi_val = float(latest_bar.get('RSI', 50.0))
         supertrend_dir = latest_bar['SuperTrend_Dir']
-        st_15m = self._get_closed_15m_supertrend(df_ind, now_dt)
-
-        pred = self.classifier.predict(latest_bar)
-        bull_prob = pred['bull_prob']
-        bear_prob = pred['bear_prob']
 
         signal = None
         if spot_close >= vwap and supertrend_dir == 1 and bull_prob >= self.classifier.confidence_threshold:
-            if st_15m is not None and st_15m != 1:
-                console.print(f"[dim]Bullish 5m signal skipped: 15m SuperTrend is bearish ({st_15m}).[/dim]")
+            if adx_val < STRATEGY.adx_threshold:
+                console.print(f"[dim]Bullish 5m signal skipped: ADX {adx_val:.1f} < {STRATEGY.adx_threshold:.1f} (sideways/chop).[/dim]")
+            elif rsi_val > STRATEGY.rsi_entry_max:
+                console.print(f"[dim]Bullish 5m signal skipped: RSI {rsi_val:.1f} > {STRATEGY.rsi_entry_max:.1f} (overbought exhaustion).[/dim]")
             else:
                 signal = "BUY_CE"
         elif spot_close <= vwap and supertrend_dir == -1 and bear_prob >= self.classifier.confidence_threshold:
-            if st_15m is not None and st_15m != -1:
-                console.print(f"[dim]Bearish 5m signal skipped: 15m SuperTrend is bullish ({st_15m}).[/dim]")
+            if adx_val < STRATEGY.adx_threshold:
+                console.print(f"[dim]Bearish 5m signal skipped: ADX {adx_val:.1f} < {STRATEGY.adx_threshold:.1f} (sideways/chop).[/dim]")
+            elif rsi_val < STRATEGY.rsi_entry_min:
+                console.print(f"[dim]Bearish 5m signal skipped: RSI {rsi_val:.1f} < {STRATEGY.rsi_entry_min:.1f} (oversold exhaustion).[/dim]")
             else:
                 signal = "BUY_PE"
 
@@ -512,6 +523,13 @@ class LiveMarketRunner:
                     if live_spot > 0:
                         if abs(live_spot - spot_close) > 50.0:
                             console.print(f"[yellow]Signal skipped: Bar close (₹{spot_close:.1f}) diverged from live spot (₹{live_spot:.1f}).[/yellow]")
+                            return
+                        adverse_drift = (spot_close - live_spot) if signal == "BUY_CE" else (live_spot - spot_close)
+                        if adverse_drift > STRATEGY.max_adverse_spot_drift:
+                            console.print(
+                                f"[yellow]Signal skipped: Live spot (₹{live_spot:.1f}) already moved {adverse_drift:.1f} pts "
+                                f"against {signal} vs bar close (₹{spot_close:.1f}) (> {STRATEGY.max_adverse_spot_drift:.0f} pts).[/yellow]"
+                            )
                             return
                         entry_spot = float(live_spot)
                 except Exception:
@@ -531,10 +549,6 @@ class LiveMarketRunner:
             candle_dict = latest_bar.to_dict()
             candle_dict['Close'] = entry_spot
             candle_dict['time_str'] = datetime.now().strftime("%H:%M IST")
-            
-            # Days to nearest weekly expiry (calibrated for real trading-day DTE)
-            days_to_expiry = max((expiry_date - now_dt.date()).days, 0)
-            dte = max(days_to_expiry * 0.4 + 0.1, 0.15)
 
             advisory = self.analyst.analyze_setup(
                 current_candle=candle_dict,
@@ -751,35 +765,39 @@ class LiveMarketRunner:
         return exit_triggered
 
     def send_and_save_eod_summary(self) -> str:
-        """Generates, prints, persists to disk, and sends the EOD summary report to Telegram."""
+        """Generates, prints, persists to disk, and sends the EOD summary & Strategy Arena comparison."""
         summary = self.journal.get_eod_summary()
         from live.notifier import format_eod_summary_alert, send_telegram_alert, send_whatsapp_alert
         
-        # 1. Format Telegram Message
+        # 1. Format Primary EOD + Multi-Strategy Arena Leaderboard
         eod_msg = format_eod_summary_alert(summary)
+        comp_path = self.arena.save_comparison_report()
+        arena_report = self.arena.format_comparison_report()
+        full_eod_msg = f"{eod_msg}\n\n{arena_report}"
         
         # 2. Print to Console
         console.print("\n[bold cyan]═══════════════════ END OF DAY PERFORMANCE REPORT ═══════════════════[/bold cyan]")
-        console.print(eod_msg)
+        console.print(full_eod_msg)
         console.print("[bold cyan]═════════════════════════════════════════════════════════════════════[/bold cyan]\n")
         
-        # 3. Save a persistent copy to disk (reports/daily_summary_YYYY-MM-DD.txt)
+        # 3. Save persistent copies to disk
         reports_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "reports")
         os.makedirs(reports_dir, exist_ok=True)
         txt_path = os.path.join(reports_dir, f"daily_summary_{summary['date']}.txt")
         try:
             with open(txt_path, "w", encoding="utf-8") as f:
-                f.write(eod_msg)
+                f.write(full_eod_msg)
             console.print(f"[bold green]✓ Saved persistent EOD report copy to:[/] [cyan]{txt_path}[/cyan]")
+            console.print(f"[bold green]✓ Saved Multi-Strategy comparison report to:[/] [cyan]{comp_path}[/cyan]")
         except Exception as e:
             console.print(f"[yellow]Could not save EOD text copy: {e}[/yellow]")
             
         # 4. Dispatch to Telegram and WhatsApp
-        if send_telegram_alert(eod_msg):
+        if send_telegram_alert(full_eod_msg):
             console.print("[bold green]✓ EOD Summary Report dispatched to Telegram![/bold green]")
-        if send_whatsapp_alert(eod_msg):
+        if send_whatsapp_alert(full_eod_msg):
             console.print("[bold green]✓ EOD Summary Report dispatched to WhatsApp![/bold green]")
-        return eod_msg
+        return full_eod_msg
 
     def start_loop(self):
         """Main live loop polling candles every interval."""
@@ -792,7 +810,7 @@ class LiveMarketRunner:
                 # EOD Report Trigger & Clean Auto-Shutdown (at or after 15:30 IST)
                 now_t = datetime.now().time()
                 if now_t >= dtime(15, 30):
-                    if self.active_trades:
+                    if self.active_trades or self.arena.get_open_trackers():
                         option_ltps = self._fetch_live_option_ltps()
                         self._manage_all_active_trades(option_ltps=option_ltps)
                     if not self.eod_report_sent:
@@ -802,7 +820,7 @@ class LiveMarketRunner:
                     break
 
                 # Real-time position & Target-2 info tracking between 5m bars using lightweight Spot + Option LTP
-                if (self.active_trades or self.shadow_targets) and isinstance(self.broker, AngelOneBroker) and self.broker.is_connected:
+                if (self.active_trades or self.shadow_targets or self.arena.get_open_trackers()) and isinstance(self.broker, AngelOneBroker) and self.broker.is_connected:
                     try:
                         spot_ltp = self.broker.get_ltp("Nifty 50", "99926000", "NSE")
                         spot_arg = spot_ltp if spot_ltp > 0 else None

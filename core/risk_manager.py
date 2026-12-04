@@ -34,7 +34,7 @@ class RiskManager:
         """Check if daily circuit breakers or trade limits are breached."""
         if RISK.max_trades_per_day is not None and RISK.max_trades_per_day > 0 and self.daily_trade_count >= RISK.max_trades_per_day:
             return False, f"Max daily trade limit ({RISK.max_trades_per_day}) reached."
-        if self.daily_pnl <= -abs(RISK.max_daily_loss):
+        if RISK.max_daily_loss is not None and RISK.max_daily_loss > 0 and self.daily_pnl <= -abs(RISK.max_daily_loss):
             return False, f"Daily max loss circuit breaker (-₹{abs(RISK.max_daily_loss)}) hit. Trading halted for day."
         min_allowed_capital = max(3000.0, self.initial_capital * 0.25)
         if self.current_capital < min_allowed_capital:
