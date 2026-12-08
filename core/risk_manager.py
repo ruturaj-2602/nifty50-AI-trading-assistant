@@ -21,6 +21,7 @@ class RiskManager:
         self.current_capital = capital
         self.daily_pnl = 0.0
         self.daily_trade_count = 0
+        self.daily_loss_count = 0
         self.current_date = None
 
     def reset_daily_metrics_if_new_day(self, trade_date):
@@ -29,11 +30,15 @@ class RiskManager:
             self.current_date = trade_date
             self.daily_pnl = 0.0
             self.daily_trade_count = 0
+            self.daily_loss_count = 0
 
     def can_take_trade(self) -> Tuple[bool, str]:
         """Check if daily circuit breakers or trade limits are breached."""
         if RISK.max_trades_per_day is not None and RISK.max_trades_per_day > 0 and self.daily_trade_count >= RISK.max_trades_per_day:
             return False, f"Max daily trade limit ({RISK.max_trades_per_day}) reached."
+        max_losses = getattr(RISK, 'max_losses_per_day', None)
+        if max_losses is not None and max_losses > 0 and self.daily_loss_count >= max_losses:
+            return False, f"Max daily losing trades ({max_losses}) hit. Protecting remaining capital."
         if RISK.max_daily_loss is not None and RISK.max_daily_loss > 0 and self.daily_pnl <= -abs(RISK.max_daily_loss):
             return False, f"Daily max loss circuit breaker (-₹{abs(RISK.max_daily_loss)}) hit. Trading halted for day."
         min_allowed_capital = max(3000.0, self.initial_capital * 0.25)
@@ -123,10 +128,12 @@ class RiskManager:
         }
 
     def update_capital(self, net_pnl: float):
-        """Update running capital and daily PnL."""
+        """Update running capital, daily PnL, and loss count."""
         self.current_capital += net_pnl
         self.daily_pnl += net_pnl
         self.daily_trade_count += 1
+        if net_pnl <= 0:
+            self.daily_loss_count += 1
 
 from typing import Tuple as Tuple_can_trade
 

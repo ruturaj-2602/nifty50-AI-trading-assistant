@@ -4,6 +4,7 @@ Simulates real-world execution with option Greeks, slippage,
 transaction taxes (STT/GST/Exchange/SEBI), trailing SL, and 15:15 square-off.
 """
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import List, Dict, Any, Optional
 import pandas as pd
 import numpy as np
@@ -12,6 +13,7 @@ from config import MARKET, STRATEGY, RISK
 from core.options_pricer import BlackScholesEngine
 from core.risk_manager import RiskManager
 from core.indicators import add_all_indicators
+from core.strategy import evaluate_unified_signal, get_intraday_1h_ref_close, compute_spot_sl_tp
 from ai.features import engineer_features
 from ai.model import IntradaySignalClassifier
 
@@ -53,181 +55,127 @@ class BacktestEngine:
         self.trades: List[TradeRecord] = []
         self.equity_curve: List[Dict[str, Any]] = []
 
-    def run(self, df: pd.DataFrame, train_ratio: float = 0.5) -> pd.DataFrame:
+    def run(self, df: pd.DataFrame, train_ratio: float = 0.0) -> pd.DataFrame:
         """
-        Runs out-of-sample backtest.
-        Trains AI classifier on first `train_ratio` (e.g. 50%), then runs
-        live-simulation backtest strictly on the remaining unseen test set.
+        Runs conservative event-driven backtest of the Unified PB+ORB strategy
+        (SL-first intrabar ordering, 1 open position per contract, unlimited daily trades, 10-min SL cooldown).
         """
-        print("[Backtester] Preparing indicators and ML feature pipeline...")
+        print("[Backtester] Preparing indicators and feature pipeline...")
         df_ind = add_all_indicators(df)
         df_feat = engineer_features(df_ind).dropna()
-        
-        total_rows = len(df_feat)
-        train_size = int(total_rows * train_ratio)
-        
-        train_df = df_feat.iloc[:train_size].copy()
-        test_df = df_feat.iloc[train_size:].copy()
-        
-        print(f"[Backtester] Training AI Model on {len(train_df)} historical candles...")
-        self.classifier.train(train_df)
-        
-        print(f"[Backtester] Executing walk-forward out-of-sample backtest on {len(test_df)} candles...")
-        
-        current_trade = None
+
+        test_df = df_feat.iloc[int(len(df_feat) * train_ratio):].copy() if train_ratio > 0 else df_feat
+        print(f"[Backtester] Running Unified PB+ORB conservative simulation on {len(test_df)} candles...")
+
+        active_trades: List[Dict[str, Any]] = []
         trade_id_counter = 1
-        
+        last_sl_bar = -99
+
         dates = test_df.index.date
-        times = test_df.index.strftime("%H:%M")
-        
         for idx in range(len(test_df)):
             row = test_df.iloc[idx]
             curr_date = dates[idx]
-            curr_time = times[idx]
             curr_dt = test_df.index[idx]
-            
-            # Reset daily limits on new day
+            eval_dt = curr_dt + timedelta(minutes=5)
+            curr_time = eval_dt.strftime("%H:%M")
+
             self.risk_manager.reset_daily_metrics_if_new_day(curr_date)
-            
-            # Record daily equity snapshot at start of day
+
             if idx == 0 or dates[idx] != dates[idx - 1]:
                 self.equity_curve.append({
                     "date": curr_date.strftime("%Y-%m-%d"),
                     "capital": round(self.risk_manager.current_capital, 2)
                 })
-            
-            # 1. Manage Active Trade if any
-            if current_trade is not None:
-                spot_high = row['High']
-                spot_low = row['Low']
-                spot_close = row['Close']
-                
-                current_trade['bars_held'] += 1
-                
-                # Expiry DTE estimation: Thursday is expiry (weekday == 3)
-                days_to_thursday = (3 - curr_dt.weekday()) % 7
-                dte = max(days_to_thursday + (17.5 - curr_dt.hour) / 24.0, 0.1)
-                
-                # Check Spot SL / Target triggers
+
+            days_to_tue = (1 - curr_dt.weekday()) % 7
+            dte = max(days_to_tue * 0.4 + 0.1, 0.15)
+
+            # 1. Manage All Active Contract Positions (Conservative: Stop Loss checked BEFORE Target 1)
+            remaining_trades: List[Dict[str, Any]] = []
+            for tr in active_trades:
+                spot_high = float(row['High'])
+                spot_low = float(row['Low'])
+                spot_close = float(row['Close'])
+                tr['bars_held'] += 1
+
                 exit_triggered = False
                 exit_reason = ""
                 spot_exit = spot_close
-                
-                is_ce = (current_trade['option_type'] == "CE")
-                
-                # A. Stop Loss Check
-                if is_ce and spot_low <= current_trade['spot_sl']:
+                is_ce = (tr['option_type'] == "CE")
+
+                if (is_ce and spot_low <= tr['spot_sl']) or ((not is_ce) and spot_high >= tr['spot_sl']):
                     exit_triggered = True
                     exit_reason = "STOP_LOSS"
-                    spot_exit = current_trade['spot_sl']
-                elif (not is_ce) and spot_high >= current_trade['spot_sl']:
+                    spot_exit = tr['spot_sl']
+                    last_sl_bar = idx
+                elif (is_ce and spot_high >= tr['spot_target']) or ((not is_ce) and spot_low <= tr['spot_target']):
                     exit_triggered = True
-                    exit_reason = "STOP_LOSS"
-                    spot_exit = current_trade['spot_sl']
-                    
-                # B. Target 2 Check (Full target hit)
-                elif is_ce and spot_high >= current_trade['spot_target_2']:
-                    exit_triggered = True
-                    exit_reason = "TARGET_2_HIT"
-                    spot_exit = current_trade['spot_target_2']
-                elif (not is_ce) and spot_low <= current_trade['spot_target_2']:
-                    exit_triggered = True
-                    exit_reason = "TARGET_2_HIT"
-                    spot_exit = current_trade['spot_target_2']
-                    
-                # C. Target 1 Reached: Trail SL to Breakeven
-                elif not current_trade.get('sl_trailed', False):
-                    if is_ce and spot_high >= current_trade['spot_target']:
-                        current_trade['spot_sl'] = current_trade['spot_entry'] # Trail SL to cost
-                        current_trade['sl_trailed'] = True
-                    elif (not is_ce) and spot_low <= current_trade['spot_target']:
-                        current_trade['spot_sl'] = current_trade['spot_entry']
-                        current_trade['sl_trailed'] = True
-                        
-                # D. Mandatory Square-off at 15:15 IST
-                if not exit_triggered and curr_time >= MARKET.square_off_time:
+                    exit_reason = "TARGET_1_HIT"
+                    spot_exit = tr['spot_target']
+                elif curr_time >= MARKET.square_off_time:
                     exit_triggered = True
                     exit_reason = "INTRADAY_SQUARE_OFF"
                     spot_exit = spot_close
-                    
-                # Execute Trade Exit
+
                 if exit_triggered:
                     exit_greeks = self.bs_engine.calculate_greeks(
                         spot=spot_exit,
-                        strike=current_trade['strike'],
-                        dte_days=dte,
+                        strike=tr['strike'],
+                        dte_days=max(dte - 0.15, 0.05),
                         iv=self.iv,
-                        option_type=current_trade['option_type']
+                        option_type=tr['option_type']
                     )
                     exit_prem = max(round(exit_greeks.price, 2), 0.5)
-                    
-                    gross_pnl = (exit_prem - current_trade['entry_premium']) * current_trade['quantity']
+                    gross_pnl = (exit_prem - tr['entry_premium']) * tr['quantity']
                     charges_dict = self.risk_manager.calculate_costs(
-                        buy_price=current_trade['entry_premium'],
+                        buy_price=tr['entry_premium'],
                         sell_price=exit_prem,
-                        quantity=current_trade['quantity']
+                        quantity=tr['quantity']
                     )
                     total_charges = charges_dict['total_costs']
                     net_pnl = gross_pnl - total_charges
-                    pnl_pct = (net_pnl / current_trade['capital_committed']) * 100.0
-                    
-                    # Update Risk Manager Capital
+                    pnl_pct = (net_pnl / tr['capital_committed']) * 100.0
                     self.risk_manager.update_capital(net_pnl)
-                    
+
                     self.trades.append(TradeRecord(
                         trade_id=trade_id_counter,
-                        entry_date=current_trade['entry_date'],
-                        entry_time=current_trade['entry_time'],
+                        entry_date=tr['entry_date'],
+                        entry_time=tr['entry_time'],
                         exit_time=curr_time,
-                        contract=current_trade['contract'],
-                        option_type=current_trade['option_type'],
-                        strike=current_trade['strike'],
-                        lots=current_trade['lots'],
-                        quantity=current_trade['quantity'],
-                        spot_entry=current_trade['spot_entry'],
+                        contract=tr['contract'],
+                        option_type=tr['option_type'],
+                        strike=tr['strike'],
+                        lots=tr['lots'],
+                        quantity=tr['quantity'],
+                        spot_entry=tr['spot_entry'],
                         spot_exit=round(spot_exit, 2),
-                        entry_premium=current_trade['entry_premium'],
+                        entry_premium=tr['entry_premium'],
                         exit_premium=exit_prem,
                         gross_pnl=round(gross_pnl, 2),
                         total_charges=round(total_charges, 2),
                         net_pnl=round(net_pnl, 2),
                         pnl_pct=round(pnl_pct, 2),
                         exit_reason=exit_reason,
-                        holding_bars=current_trade['bars_held']
+                        holding_bars=tr['bars_held']
                     ))
-                    
                     trade_id_counter += 1
-                    current_trade = None
-                    
-            # 2. Check for New Entry if no active trade
-            if current_trade is None:
-                # Time filter: Entry only between 09:20 and 14:45
-                if curr_time < MARKET.entry_start_time or curr_time > MARKET.entry_cutoff_time:
+                else:
+                    remaining_trades.append(tr)
+            active_trades = remaining_trades
+
+            # 2. Check for New Entry using shared Unified Strategy (allows distinct contracts concurrently)
+            if idx > 0 and dates[idx] == dates[idx - 1]:
+                can_trade, _ = self.risk_manager.can_take_trade()
+                if not can_trade or (idx - last_sl_bar) <= 2 or curr_time >= MARKET.square_off_time:
                     continue
-                # Skip lunch hour dead zone (11:30 - 13:15 IST)
-                if "11:30" <= curr_time <= "13:15":
-                    continue
-                    
-                spot_close = row['Close']
-                atr = row['ATR']
-                vwap = row['VWAP']
-                supertrend_dir = row['SuperTrend_Dir']
-                rsi = row['RSI']
-                adx = row.get('ADX', 22.0)
-                
-                # Evaluate ML setup
-                ml_pred = self.classifier.predict(row)
-                bull_prob = ml_pred['bull_prob']
-                bear_prob = ml_pred['bear_prob']
-                
-                signal = None
-                if spot_close >= vwap and supertrend_dir == 1 and bull_prob >= self.classifier.confidence_threshold and adx >= 18 and rsi >= 50:
-                    signal = "BUY_CE"
-                elif spot_close <= vwap and supertrend_dir == -1 and bear_prob >= self.classifier.confidence_threshold and adx >= 18 and rsi <= 50:
-                    signal = "BUY_PE"
-                
-                if signal in ("BUY_CE", "BUY_PE"):
-                        
+
+                prev_bar = test_df.iloc[idx - 1]
+                ref_1h = get_intraday_1h_ref_close(test_df, idx)
+                res = evaluate_unified_signal(row, prev_bar, eval_dt.time(), intraday_1h_ref=ref_1h)
+                if res:
+                    signal, _, _ = res
+                    spot_close = float(row['Close'])
+                    atr = float(row['ATR'])
                     option_type = "CE" if signal == "BUY_CE" else "PE"
                     strike = self.bs_engine.select_strike(
                         spot=spot_close,
@@ -235,45 +183,24 @@ class BacktestEngine:
                         selection_mode=STRATEGY.strike_selection,
                         strike_gap=MARKET.strike_gap
                     )
-                    
-                    # Dynamic ATR Stop Loss & Target
-                    sl_pts = round(max(atr * 1.2, 25.0), 1)
-                    tp_pts = round(sl_pts * STRATEGY.min_risk_reward, 1)
-                    
-                    if option_type == "CE":
-                        spot_sl = spot_close - sl_pts
-                        spot_tp1 = spot_close + tp_pts
-                        spot_tp2 = spot_close + (tp_pts * 1.4)
-                    else:
-                        spot_sl = spot_close + sl_pts
-                        spot_tp1 = spot_close - tp_pts
-                        spot_tp2 = spot_close - (tp_pts * 1.4)
-                        
-                    # DTE calculation
-                    days_to_thursday = (3 - curr_dt.weekday()) % 7
-                    dte = max(days_to_thursday + (17.5 - curr_dt.hour) / 24.0, 0.1)
-                    
+                    if any(tr['strike'] == strike and tr['option_type'] == option_type for tr in active_trades):
+                        continue
+                    sl_pts, tp_pts = compute_spot_sl_tp(atr, rr=STRATEGY.min_risk_reward)
+                    spot_sl = spot_close - sl_pts if option_type == "CE" else spot_close + sl_pts
+                    spot_tp1 = spot_close + tp_pts if option_type == "CE" else spot_close - tp_pts
+                    spot_tp2 = spot_close + (tp_pts * 1.5) if option_type == "CE" else spot_close - (tp_pts * 1.5)
+
                     opt_levels = self.bs_engine.map_spot_to_option_levels(
-                        spot_entry=spot_close,
-                        spot_sl=spot_sl,
-                        spot_target=spot_tp1,
-                        strike=strike,
-                        option_type=option_type,
-                        dte_days=dte,
-                        iv=self.iv
+                        spot_entry=spot_close, spot_sl=spot_sl, spot_target=spot_tp1,
+                        strike=strike, option_type=option_type, dte_days=dte, iv=self.iv
                     )
-                    
                     entry_prem = opt_levels['entry_premium']
-                    risk_per_share = opt_levels['risk_per_share']
-                    
-                    # Risk management position sizing
                     pos_res = self.risk_manager.calculate_position_size(
-                        entry_premium=entry_prem,
-                        risk_per_share=risk_per_share
+                        entry_premium=entry_prem, risk_per_share=opt_levels['risk_per_share']
                     )
-                    
-                    if pos_res.is_valid and pos_res.lots >= 1:
-                        current_trade = {
+                    locked_capital = sum(tr['capital_committed'] for tr in active_trades)
+                    if pos_res.is_valid and pos_res.lots >= 1 and (self.risk_manager.current_capital - locked_capital) >= pos_res.capital_required:
+                        active_trades.append({
                             "entry_date": curr_date.strftime("%Y-%m-%d"),
                             "entry_time": curr_time,
                             "contract": f"NIFTY {strike} {option_type}",
@@ -288,8 +215,7 @@ class BacktestEngine:
                             "spot_target_2": round(spot_tp2, 2),
                             "entry_premium": entry_prem,
                             "bars_held": 0,
-                            "sl_trailed": False
-                        }
+                        })
 
         # Final equity point
         self.equity_curve.append({

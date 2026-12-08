@@ -6,6 +6,7 @@ Greeks analysis, and risk-managed execution parameters for NIFTY traders.
 from typing import Dict, Any, Optional
 from datetime import datetime
 from core.options_pricer import BlackScholesEngine
+from core.strategy import compute_spot_sl_tp
 from config import STRATEGY, RISK, MARKET
 
 class AIAnalyst:
@@ -18,7 +19,9 @@ class AIAnalyst:
         ml_prediction: dict,
         iv: float = 0.11,
         dte_days: float = 1.2,
-        broker = None
+        broker = None,
+        tp_rr: Optional[float] = STRATEGY.min_risk_reward,
+        tp_opt_pts: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Synthesizes technical indicators, options Greeks, and ML predictions
@@ -51,24 +54,31 @@ class AIAnalyst:
         entry_greeks = self.bs_engine.calculate_greeks(spot_close, strike, dte_days, iv, option_type)
         delta = max(abs(entry_greeks.delta), 0.35)
 
-        # Dynamic ATR-based Stop Loss in Spot Points (capped at 38 pts so 1 SL never exceeds 1 T2 win)
-        sl_points = round(min(max(atr * 1.0, 26.0), 38.0), 1)
+        # Dynamic ATR-based Stop Loss (1.15x ATR in 26-42 Spot pts; sl_points already includes 1.15x scaling)
+        rr_val = float(tp_rr) if tp_rr is not None else STRATEGY.min_risk_reward
+        sl_points, rr_tp_points = compute_spot_sl_tp(atr, rr=rr_val)
         sl_opt_pts = round(sl_points * delta, 1)
 
-        # Confidence-driven Option Premium Targets (in option points):
-        # - Standard confidence (< 78%): T1 = 18 to 24 pts (trail SL to cost), T2 = 30 to 36 pts (positive R:R)
-        # - Full confidence (>= 78%): T1 = 22 to 24 pts (trail SL to cost), T2 = 50 pts runner
-        if confidence >= 0.78:
-            target1_opt_pts = 24.0 if confidence >= 0.85 else 22.0
-            target2_opt_pts = 50.0
+        if tp_opt_pts is not None:
+            target1_opt_pts = round(float(tp_opt_pts), 1)
+            target2_opt_pts = round(target1_opt_pts * 1.5, 1)
+            target_points = round(target1_opt_pts / delta, 1)
+            target_points_2 = round(target2_opt_pts / delta, 1)
+        elif tp_rr is not None:
+            target_points = rr_tp_points
+            target_points_2 = round(target_points * 1.5, 1)
+            target1_opt_pts = round(target_points * delta, 1)
+            target2_opt_pts = round(target_points_2 * delta, 1)
         else:
-            conf_factor = min(max((confidence - 0.50) / 0.28, 0.0), 1.0)
-            target1_opt_pts = round(18.0 + conf_factor * 6.0, 1)   # 18.0 - 24.0 pts (~22.3+ pts at >=70%)
-            target2_opt_pts = round(30.0 + conf_factor * 6.0, 1)   # 30.0 - 36.0 pts
-
-        # Convert Option Point targets into NIFTY Spot Points via Delta
-        target_points = round(target1_opt_pts / delta, 1)
-        target_points_2 = round(target2_opt_pts / delta, 1)
+            if confidence >= 0.78:
+                target1_opt_pts = 24.0 if confidence >= 0.85 else 22.0
+                target2_opt_pts = 50.0
+            else:
+                conf_factor = min(max((confidence - 0.50) / 0.28, 0.0), 1.0)
+                target1_opt_pts = round(18.0 + conf_factor * 6.0, 1)
+                target2_opt_pts = round(30.0 + conf_factor * 6.0, 1)
+            target_points = round(target1_opt_pts / delta, 1)
+            target_points_2 = round(target2_opt_pts / delta, 1)
 
         if option_type == "CE":
             spot_sl = spot_close - sl_points

@@ -1,18 +1,19 @@
 """
 Multi-Strategy Paper Shadow Arena.
-Runs all candidate NIFTY 50 options strategies in parallel during live market hours
-using real Spot + Option LTPs without placing extra real orders or alerts, and generates
-a daily + cumulative EOD P&L comparison leaderboard.
+Runs 7 low-trade, high-conviction NIFTY 50 options strategies in parallel during live
+market hours using real Spot + Option LTPs without placing duplicate real orders or alerts,
+and generates a daily + cumulative EOD P&L comparison leaderboard.
 """
 import os
 import json
 import glob
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 import pandas as pd
 
 from config import MARKET, STRATEGY
 from core.indicators import calculate_supertrend
+from core.strategy import evaluate_unified_signal
 
 REPORTS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "reports")
 
@@ -39,43 +40,50 @@ def compute_closed_15m_supertrend(df_ind: pd.DataFrame, now_dt: datetime) -> Opt
     return int(st_dir.iloc[-1])
 
 
-STRATEGY_DEFINITIONS: List[Dict[str, str]] = [
+STRATEGY_DEFINITIONS: List[Dict[str, Any]] = [
     {
-        "id": "S1_Core_65",
-        "label": "Core Reliable (65%+ADX15+RSI)",
-        "description": "5m VWAP+ST + AI>=65% + ADX>=15 + RSI[28,72] + 0-DTE lunch skip",
+        "id": "S1_ORB_Momentum_Pro",
+        "label": "ORB Momentum Pro (Active)",
+        "description": "15m ORB + rising ADX>=22 + VWAP/ST/EMA9-21 + candle confirm + 4 ATR cap (SL 1.15x, RR 1.50, Max 2L/d)",
+        "max_trades": None,
+        "max_losses": 2,
+        "cooldown_mins": 10,
+        "rr_tp": 1.50,
+        "tp_opt": None,
     },
     {
-        "id": "S2_Strict_70_15m",
-        "label": "Strict Multi-TF (70%+15m+ADX18)",
-        "description": "5m VWAP+ST + 15m ST + AI>=70% + ADX>=18 + RSI[28,72] + 0-DTE lunch",
+        "id": "S2_PB_ORB_145R",
+        "label": "PB+ORB Combo (1.45R)",
+        "description": "EMA9 pullback or rising-ADX ORB + candle confirm (SL 1.15x, RR 1.45, 1 pos/contract)",
+        "max_trades": None,
+        "max_losses": 2,
+        "cooldown_mins": 10,
+        "rr_tp": 1.45,
+        "tp_opt": None,
     },
     {
-        "id": "S3_Base_70",
-        "label": "Original Base (70% No Filters)",
-        "description": "5m VWAP+ST + AI>=70% (no ADX/RSI/15m/lunch filters)",
+        "id": "S3_Core_ML_58",
+        "label": "Regularized AI Hybrid (58%)",
+        "description": "5m VWAP+ST + RegML>=58% + ADX>=16 + RSI[32,68] + 0-DTE lunch (RR 1.40, Max 2L/d)",
+        "max_trades": None,
+        "max_losses": 2,
+        "cooldown_mins": 10,
+        "rr_tp": 1.40,
+        "tp_opt": None,
     },
     {
-        "id": "S4_Active_60",
-        "label": "Active AI (60%+ADX15+RSI)",
-        "description": "5m VWAP+ST + AI>=60% + ADX>=15 + RSI[28,72]",
-    },
-    {
-        "id": "S5_TechTrend_NoML",
-        "label": "Pure Tech Trend (No ML Veto)",
-        "description": "5m VWAP+ST + EMA9/21 + ADX>=18 + RSI[52-72/28-48]",
-    },
-    {
-        "id": "S6_ORB_Momentum",
-        "label": "ORB Breakout Momentum",
-        "description": "15m ORB breakout + VWAP+ST + ADX>=20 + RSI[30,72] (09:30-14:30)",
-    },
-    {
-        "id": "S7_VWAP_MeanRev",
-        "label": "VWAP Mean-Reversion",
-        "description": "|vwap_dev_atr|>=2.2 + RSI<=30/>=70 + reversal candle (ADX<=28)",
+        "id": "S4_ST_Flip_Sniper",
+        "label": "SuperTrend Flip Sniper",
+        "description": "Fresh 5m SuperTrend flip + VWAP + EMA9/21 + ADX>=18 (RR 1.50, Max 2L/d)",
+        "max_trades": None,
+        "max_losses": 2,
+        "cooldown_mins": 10,
+        "rr_tp": 1.50,
+        "tp_opt": None,
     },
 ]
+
+_STRATEGY_MAP: Dict[str, Dict[str, Any]] = {s["id"]: s for s in STRATEGY_DEFINITIONS}
 
 
 def _compute_charges_and_net(entry_p: float, exit_p: float, qty: int) -> Tuple[float, float, float]:
@@ -91,13 +99,14 @@ def _compute_charges_and_net(entry_p: float, exit_p: float, qty: int) -> Tuple[f
 
 
 class StrategyArena:
-    """Tracks shadow paper trades across multiple strategies simultaneously."""
+    """Tracks shadow paper trades across multiple low-trade high-conviction strategies simultaneously."""
 
     def __init__(self, arena_date: Optional[str] = None):
         self.date_str = arena_date or datetime.now().strftime("%Y-%m-%d")
         os.makedirs(REPORTS_DIR, exist_ok=True)
         self.file_path = os.path.join(REPORTS_DIR, f"strategy_arena_{self.date_str}.json")
         self.state: Dict[str, Dict[str, Any]] = self._load()
+        self._last_sl_dt: Dict[str, datetime] = {}
 
     def _default_state(self) -> Dict[str, Dict[str, Any]]:
         return {
@@ -145,69 +154,59 @@ class StrategyArena:
         bear_prob: float,
         st_15m: Optional[int],
         is_zero_dte: bool,
+        prev_bar: Optional[pd.Series] = None,
+        intraday_1h_ref: Optional[float] = None,
     ) -> Dict[str, Optional[Tuple[str, float]]]:
-        """Evaluates every strategy on the closed 5m bar. Returns {strategy_id: (signal, confidence)}."""
+        """Evaluates tracked strategies on the closed 5m bar. Returns {strategy_id: (signal, confidence)}."""
         spot = float(bar["Close"])
         open_p = float(bar["Open"])
+        high_p = float(bar["High"])
+        low_p = float(bar["Low"])
         vwap = float(bar["VWAP"])
+        atr = max(float(bar.get("ATR", 25.0)), 1.0)
         st5 = int(bar["SuperTrend_Dir"])
         adx = float(bar.get("ADX", 0.0))
         rsi = float(bar.get("RSI", 50.0))
         ema9 = float(bar.get("EMA_9", spot))
         ema21 = float(bar.get("EMA_21", spot))
         orb_pos = float(bar.get("orb_pos", 0.0))
-        vwap_dev_atr = float(bar.get("vwap_dev_atr", 0.0))
+
+        prev_st5 = int(prev_bar["SuperTrend_Dir"]) if prev_bar is not None else st5
+        prev_close = float(prev_bar["Close"]) if prev_bar is not None else spot
+        prev_adx = float(prev_bar.get("ADX", adx)) if prev_bar is not None else adx
+        ref_1h = float(intraday_1h_ref) if intraday_1h_ref and intraday_1h_ref > 0 else open_p
+        move_1h_atr = (spot - ref_1h) / atr
 
         out: Dict[str, Optional[Tuple[str, float]]] = {s["id"]: None for s in STRATEGY_DEFINITIONS}
         in_lunch = dtime(11, 30) <= now_time <= dtime(13, 15)
 
-        # S1: Core Reliable (65% + ADX>=15 + RSI[28,72] + 0-DTE lunch skip)
-        if not (is_zero_dte and in_lunch) and adx >= 15.0:
-            if spot >= vwap and st5 == 1 and bull_prob >= 0.65 and rsi <= 72.0:
-                out["S1_Core_65"] = ("BUY_CE", bull_prob)
-            elif spot <= vwap and st5 == -1 and bear_prob >= 0.65 and rsi >= 28.0:
-                out["S1_Core_65"] = ("BUY_PE", bear_prob)
+        # S1: ORB Momentum Pro (Primary Active Strategy)
+        uni = evaluate_unified_signal(bar, prev_bar, now_time, intraday_1h_ref=intraday_1h_ref)
+        if uni is not None:
+            out["S1_ORB_Momentum_Pro"] = (uni[0], uni[1])
 
-        # S2: Strict Multi-TF (70% + 15m ST + ADX>=18 + RSI[28,72] + 0-DTE lunch skip)
-        if not (is_zero_dte and in_lunch) and adx >= 18.0:
-            if spot >= vwap and st5 == 1 and (st_15m is None or st_15m == 1) and bull_prob >= 0.70 and rsi <= 72.0:
-                out["S2_Strict_70_15m"] = ("BUY_CE", bull_prob)
-            elif spot <= vwap and st5 == -1 and (st_15m is None or st_15m == -1) and bear_prob >= 0.70 and rsi >= 28.0:
-                out["S2_Strict_70_15m"] = ("BUY_PE", bear_prob)
+        # S2: EMA9 Pullback + ORB Combo (1.45R benchmark)
+        if dtime(9, 25) <= now_time <= dtime(14, 30) and adx >= 18.0 and prev_bar is not None:
+            if spot > vwap and st5 == 1 and ema9 > ema21 and spot > open_p and spot > prev_close and rsi >= 52.0:
+                if (low_p <= ema9 + 0.25 * atr) or (orb_pos > 0 and move_1h_atr <= 4.0 and adx >= 22.0 and adx > prev_adx):
+                    out["S2_PB_ORB_145R"] = ("BUY_CE", 0.72)
+            elif spot < vwap and st5 == -1 and ema9 < ema21 and spot < open_p and spot < prev_close and rsi <= 48.0:
+                if (high_p >= ema9 - 0.25 * atr) or (orb_pos < 0 and move_1h_atr >= -4.0 and adx >= 22.0 and adx > prev_adx):
+                    out["S2_PB_ORB_145R"] = ("BUY_PE", 0.72)
 
-        # S3: Original Baseline (70%, no extra filters)
-        if spot >= vwap and st5 == 1 and bull_prob >= 0.70:
-            out["S3_Base_70"] = ("BUY_CE", bull_prob)
-        elif spot <= vwap and st5 == -1 and bear_prob >= 0.70:
-            out["S3_Base_70"] = ("BUY_PE", bear_prob)
+        # S3: Regularized AI Hybrid (58% threshold + ADX>=16 + RSI[32,68] + 0-DTE lunch skip)
+        if not (is_zero_dte and in_lunch) and dtime(9, 25) <= now_time <= dtime(14, 30) and adx >= 16.0:
+            if spot >= vwap and st5 == 1 and bull_prob >= STRATEGY.ml_confidence_threshold and 48.0 <= rsi <= 68.0:
+                out["S3_Core_ML_58"] = ("BUY_CE", bull_prob)
+            elif spot <= vwap and st5 == -1 and bear_prob >= STRATEGY.ml_confidence_threshold and 32.0 <= rsi <= 52.0:
+                out["S3_Core_ML_58"] = ("BUY_PE", bear_prob)
 
-        # S4: Active AI (60% + ADX>=15 + RSI[28,72])
-        if adx >= 15.0:
-            if spot >= vwap and st5 == 1 and bull_prob >= 0.60 and rsi <= 72.0:
-                out["S4_Active_60"] = ("BUY_CE", bull_prob)
-            elif spot <= vwap and st5 == -1 and bear_prob >= 0.60 and rsi >= 28.0:
-                out["S4_Active_60"] = ("BUY_PE", bear_prob)
-
-        # S5: Pure Technical Trend (No ML Veto)
-        if adx >= 18.0:
-            if spot >= vwap and st5 == 1 and ema9 > ema21 and 52.0 <= rsi <= 72.0:
-                out["S5_TechTrend_NoML"] = ("BUY_CE", max(bull_prob, 0.65))
-            elif spot <= vwap and st5 == -1 and ema9 < ema21 and 28.0 <= rsi <= 48.0:
-                out["S5_TechTrend_NoML"] = ("BUY_PE", max(bear_prob, 0.65))
-
-        # S6: ORB Breakout Momentum (09:30 - 14:30)
-        if dtime(9, 30) <= now_time <= dtime(14, 30) and adx >= 20.0:
-            if orb_pos > 0 and spot > vwap and st5 == 1 and 50.0 <= rsi <= 72.0:
-                out["S6_ORB_Momentum"] = ("BUY_CE", max(bull_prob, 0.65))
-            elif orb_pos < 0 and spot < vwap and st5 == -1 and 28.0 <= rsi <= 50.0:
-                out["S6_ORB_Momentum"] = ("BUY_PE", max(bear_prob, 0.65))
-
-        # S7: VWAP Mean-Reversion (Contrarian bounce/fade)
-        if dtime(9, 45) <= now_time <= dtime(14, 15) and adx <= 28.0:
-            if vwap_dev_atr <= -2.2 and rsi <= 30.0 and spot > open_p:
-                out["S7_VWAP_MeanRev"] = ("BUY_CE", max(bull_prob, 0.65))
-            elif vwap_dev_atr >= 2.2 and rsi >= 70.0 and spot < open_p:
-                out["S7_VWAP_MeanRev"] = ("BUY_PE", max(bear_prob, 0.65))
+        # S4: SuperTrend Flip Sniper
+        if dtime(9, 25) <= now_time <= dtime(14, 30) and adx >= 18.0:
+            if st5 == 1 and prev_st5 == -1 and spot > vwap and ema9 > ema21 and 50.0 <= rsi <= 68.0:
+                out["S4_ST_Flip_Sniper"] = ("BUY_CE", 0.72)
+            elif st5 == -1 and prev_st5 == 1 and spot < vwap and ema9 < ema21 and 32.0 <= rsi <= 50.0:
+                out["S4_ST_Flip_Sniper"] = ("BUY_PE", 0.72)
 
         return out
 
@@ -223,8 +222,10 @@ class StrategyArena:
         entry_spot: float,
         analyst,
         broker=None,
+        prev_bar: Optional[pd.Series] = None,
+        intraday_1h_ref: Optional[float] = None,
     ) -> List[str]:
-        """Evaluates all strategies on a newly closed 5m bar and opens shadow positions."""
+        """Evaluates tracked strategies on a newly closed 5m bar and opens shadow positions."""
         signals = self.evaluate_signals(
             bar=bar,
             now_time=now_dt.time(),
@@ -232,11 +233,14 @@ class StrategyArena:
             bear_prob=bear_prob,
             st_15m=st_15m,
             is_zero_dte=is_zero_dte,
+            prev_bar=prev_bar,
+            intraday_1h_ref=intraday_1h_ref,
         )
 
         triggered_logs: List[str] = []
-        advisory_cache: Dict[Tuple[str, float], Optional[Dict[str, Any]]] = {}
+        advisory_cache: Dict[Tuple[str, float, Any, Any], Optional[Dict[str, Any]]] = {}
         changed = False
+        now_naive = now_dt.replace(tzinfo=None) if getattr(now_dt, "tzinfo", None) is not None else now_dt
 
         for sdef in STRATEGY_DEFINITIONS:
             sid = sdef["id"]
@@ -244,10 +248,10 @@ class StrategyArena:
             if res is None:
                 continue
             sig, conf = res
-            opt_type = "CE" if sig == "BUY_CE" else "PE"
 
-            # Avoid duplicate concurrent position in same direction/strike for this strategy
+            # Enforce 1 open position per contract (other contracts may open concurrently) + cooldown + optional cap
             active_map = self.state[sid]["active"]
+            opt_type = "CE" if sig == "BUY_CE" else "PE"
             candidate_strike = analyst.bs_engine.select_strike(
                 spot=entry_spot,
                 option_type=opt_type,
@@ -259,8 +263,24 @@ class StrategyArena:
                 for tr in active_map.values()
             ):
                 continue
+            max_trades = sdef.get("max_trades")
+            if max_trades is not None and len(self.state[sid]["trades"]) >= max_trades:
+                continue
+            max_losses = sdef.get("max_losses")
+            losses_today = sum(
+                1 for t in self.state[sid]["trades"]
+                if t.get("status") == "CLOSED" and float(t.get("net_pnl", 0.0)) <= 0
+            )
+            if max_losses is not None and losses_today >= max_losses:
+                continue
+            last_sl = self._last_sl_dt.get(sid)
+            cooldown_mins = int(sdef.get("cooldown_mins", 10))
+            if last_sl is not None and (now_naive - last_sl).total_seconds() < cooldown_mins * 60:
+                continue
 
-            cache_key = (sig, round(conf, 3))
+            rr_tp = sdef.get("rr_tp")
+            tp_opt = sdef.get("tp_opt")
+            cache_key = (sig, round(conf, 3), rr_tp, tp_opt)
             if cache_key not in advisory_cache:
                 candle_dict = bar.to_dict()
                 candle_dict["Close"] = entry_spot
@@ -271,6 +291,8 @@ class StrategyArena:
                     iv=STRATEGY.default_iv,
                     dte_days=dte_days,
                     broker=broker,
+                    tp_rr=rr_tp,
+                    tp_opt_pts=tp_opt,
                 )
 
             advisory = advisory_cache[cache_key]
@@ -336,7 +358,13 @@ class StrategyArena:
 
         exit_logs: List[str] = []
         changed = False
-        ts_label = exit_time_str or datetime.now().strftime("%H:%M:%S")
+        now_dt = datetime.now()
+        if exit_time_str:
+            try:
+                now_dt = datetime.strptime(f"{self.date_str} {exit_time_str}", "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
+        ts_label = exit_time_str or now_dt.strftime("%H:%M:%S")
 
         for sdef in STRATEGY_DEFINITIONS:
             sid = sdef["id"]
@@ -352,6 +380,7 @@ class StrategyArena:
                 exit_triggered = False
                 exit_reason = ""
                 exit_prem = tr["entry_premium"]
+                is_sl = False
 
                 if is_square_off:
                     exit_triggered = True
@@ -368,6 +397,7 @@ class StrategyArena:
                     )
                     if sl_ltp or sl_spot:
                         exit_triggered = True
+                        is_sl = True
                         src = f"LTP ₹{opt_ltp:.1f}" if sl_ltp else f"Spot {tr['spot_sl']:.1f}"
                         exit_reason = f"Stop Loss ({src})"
                         exit_prem = tr["sl_premium"]
@@ -378,6 +408,8 @@ class StrategyArena:
                         exit_prem = tr["target_premium"]
 
                 if exit_triggered:
+                    if is_sl:
+                        self._last_sl_dt[sid] = now_dt
                     gross, chg, net = _compute_charges_and_net(tr["entry_premium"], exit_prem, tr["quantity"])
                     for rec in self.state[sid]["trades"]:
                         if rec.get("id") == tr.get("id") and rec.get("status") == "OPEN":

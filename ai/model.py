@@ -108,22 +108,25 @@ class IntradaySignalClassifier:
         y_bull_train = y_bull[:split_idx]
         y_bear_train = y_bear[:split_idx]
         
-        # Train Bullish Classifier
+        # Regularized classifiers prevent in-sample tree memorization and generalize out-of-sample
         self.bull_model = HistGradientBoostingClassifier(
-            max_iter=150,
+            max_iter=120,
             learning_rate=0.03,
-            max_leaf_nodes=25,
-            min_samples_leaf=20,
+            max_depth=3,
+            max_leaf_nodes=8,
+            min_samples_leaf=50,
+            l2_regularization=3.0,
             random_state=42
         )
         self.bull_model.fit(X_train, y_bull_train)
-        
-        # Train Bearish Classifier
+
         self.bear_model = HistGradientBoostingClassifier(
-            max_iter=150,
+            max_iter=120,
             learning_rate=0.03,
-            max_leaf_nodes=25,
-            min_samples_leaf=20,
+            max_depth=3,
+            max_leaf_nodes=8,
+            min_samples_leaf=50,
+            l2_regularization=3.0,
             random_state=42
         )
         self.bear_model.fit(X_train, y_bear_train)

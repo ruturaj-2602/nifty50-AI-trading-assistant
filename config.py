@@ -52,21 +52,21 @@ class StrategyConfig:
     rsi_period: int = 14
     rsi_overbought: float = 68.0
     rsi_oversold: float = 32.0
-    rsi_entry_min: float = 28.0        # Avoid exhausted PE entries below RSI 28
-    rsi_entry_max: float = 72.0        # Avoid exhausted CE entries above RSI 72
+    rsi_entry_min: float = 32.0        # Pullback/trend floor for PE entries
+    rsi_entry_max: float = 68.0        # Pullback/trend ceiling for CE entries
     max_adverse_spot_drift: float = 22.0 # Skip entry if live spot already reversed >22 pts vs bar close
     atr_period: int = 14
     supertrend_period: int = 10
     supertrend_multiplier: float = 2.5
     adx_period: int = 14
-    adx_threshold: float = 15.0        # Trend strength threshold (blocks dead chop without missing gap reversals)
+    adx_threshold: float = 22.0        # Strong & rising trend momentum threshold
     bb_period: int = 20
     bb_std: float = 2.0
     orb_minutes: int = 15              # Opening range breakout duration
 
-    # Machine Learning Signals
-    ml_confidence_threshold: float = 0.65  # Balanced conviction (~2.5 trades/day, ~2.0 PF, 62% WR OOS)
-    min_risk_reward: float = 1.35          # Target 1.35 R:R for higher win rate
+    # Machine Learning & Risk/Reward Signals
+    ml_confidence_threshold: float = 0.58  # Calibrated threshold for regularized classifier
+    min_risk_reward: float = 1.50          # Proven 1.50x ATR-scaled Spot Target 1 R:R
     
     # Options specifics
     strike_selection: Literal["ATM", "ITM_1", "OTM_1"] = "ITM_1" # ITM_1 has higher delta & lower theta decay
@@ -83,8 +83,9 @@ class RiskConfig:
     capital: float = 15000.0               # ₹15,000 user specified capital
     fixed_lots: int = 1                    # Strict 1 lot (25 shares) trading
     max_capital_per_trade: float = 12000.0 # Max capital committed per trade
-    max_trades_per_day: Optional[int] = None # Unlimited trades per day (None or <=0 disables cap)
-    max_daily_loss: Optional[float] = None   # Daily loss circuit breaker disabled (None or <=0 disables)
+    max_trades_per_day: Optional[int] = None # Unlimited winning trades per day
+    max_losses_per_day: Optional[int] = 2    # Stop opening new trades after 2 Stop Losses in a day
+    max_daily_loss: Optional[float] = None   # Daily rupee loss circuit breaker disabled
     target_risk_per_trade: float = 800.0   # Max risk per trade (~32 pts on 1 lot)
     trailing_sl_trigger_r: float = 1.0     # Move to breakeven when profit reaches 1R
     trailing_sl_step_r: float = 0.5        # Trail SL further by 0.5R for every 1R advance

@@ -14,6 +14,7 @@ from config import MARKET, STRATEGY, RISK, BROKER
 from core.indicators import add_all_indicators
 from core.options_pricer import BlackScholesEngine
 from core.risk_manager import RiskManager
+from core.strategy import evaluate_unified_signal, get_intraday_1h_ref_close
 from ai.features import engineer_features
 from ai.model import IntradaySignalClassifier
 from ai.analyst import AIAnalyst
@@ -79,6 +80,7 @@ class LiveMarketRunner:
         self.eod_report_sent = False
         self._cached_expiry_for_date = None
         self._cached_expiry_date = None
+        self.last_sl_time: Optional[datetime] = None
 
         self.risk_manager.reset_daily_metrics_if_new_day(datetime.now().date())
 
@@ -109,6 +111,7 @@ class LiveMarketRunner:
                         "sl_trailed": t.get("target1_hit", False),
                         "entry_time": t.get("entry_time", "")
                     }
+        self.risk_manager.daily_trade_count = max(self.risk_manager.daily_trade_count, len(self.journal.trades))
 
     def is_market_open(self) -> bool:
         """Checks if current time is within NSE market hours (09:15 - 15:30 IST)."""
@@ -249,13 +252,13 @@ class LiveMarketRunner:
             return generate_realistic_nifty_intraday(days=5, interval_mins=5)
 
     def _is_contract_active(self, contract: str = "", strike: int = 0, option_type: str = "") -> bool:
-        """Checks whether a trade is already active in the same contract or (strike, option_type)."""
+        """Enforces 1 open position per contract while allowing opportunities in other contracts."""
         if contract and contract in self.active_trades:
             return True
-        for t in self.active_trades.values():
-            if t.get("strike") == strike and t.get("option_type") == option_type:
-                return True
-        return False
+        return any(
+            t.get("strike") == strike and t.get("option_type") == option_type
+            for t in self.active_trades.values()
+        )
 
     def _get_option_token(self, tracker: Dict[str, Any]) -> str:
         """Returns cached Angel One symbol_token for an option tracker, resolving it if needed."""
@@ -410,10 +413,19 @@ class LiveMarketRunner:
         # If the trailing bar is < 295s old today, evaluate the most recently COMPLETED bar (iloc[-2]) instead.
         if candle_time.date() == now_dt.date() and 0 <= (now_dt - candle_time).total_seconds() < 295 and len(df_feat) >= 2:
             self.next_bar_close_ts = candle_time.timestamp() + 308
-            latest_bar = df_feat.iloc[-2]
-            candle_time = df_feat.index[-2]
+            eval_idx = len(df_feat) - 2
         else:
             self.next_bar_close_ts = candle_time.timestamp() + 608
+            eval_idx = len(df_feat) - 1
+
+        latest_bar = df_feat.iloc[eval_idx]
+        candle_time = df_feat.index[eval_idx]
+        prev_bar = (
+            df_feat.iloc[eval_idx - 1]
+            if eval_idx >= 1 and df_feat.index[eval_idx - 1].date() == candle_time.date()
+            else None
+        )
+        ref_1h = get_intraday_1h_ref_close(df_feat, eval_idx)
 
         if candle_time == self.last_candle_time:
             return # Already evaluated this bar
@@ -464,7 +476,7 @@ class LiveMarketRunner:
         bull_prob = pred['bull_prob']
         bear_prob = pred['bear_prob']
 
-        # Parallel shadow evaluation across all candidate strategies (no extra real orders/alerts)
+        # Parallel shadow evaluation (Unified PB+ORB + benchmark tracks; no extra real orders/alerts)
         st_15m = compute_closed_15m_supertrend(df_ind.loc[:candle_time], now_dt)
         arena_logs = self.arena.on_bar(
             bar=latest_bar,
@@ -477,42 +489,37 @@ class LiveMarketRunner:
             entry_spot=spot_close,
             analyst=self.analyst,
             broker=self.broker,
+            prev_bar=prev_bar,
+            intraday_1h_ref=ref_1h,
         )
         for msg in arena_logs:
             console.print(f"[dim][Arena Entry] {msg}[/dim]")
 
-        # 0-DTE Expiry Day lunch-hour chop guard (11:30 - 13:15 IST)
-        if is_zero_dte and dtime(11, 30) <= now_dt.time() <= dtime(13, 15):
-            console.print("[dim]Entry skipped: 0-DTE expiry lunch chop window (11:30-13:15 IST).[/dim]")
+        # Cooldown guard (10 min after a Stop Loss); per-contract lock allows concurrent trades in other contracts
+        if self.last_sl_time is not None and (now_dt.replace(tzinfo=None) - self.last_sl_time).total_seconds() < 600:
+            console.print("[dim]Entry skipped: 10-min post-Stop-Loss cooldown active.[/dim]")
             return
 
-        # 3. Check Risk Manager Circuit Breakers
+        # 3. Check Risk Manager Circuit Breakers & Daily Trade Cap
+        if RISK.max_trades_per_day is not None and RISK.max_trades_per_day > 0 and len(self.journal.trades) >= RISK.max_trades_per_day:
+            console.print(f"[yellow]Trade Skipped: Max daily trade limit ({RISK.max_trades_per_day}) reached.[/yellow]")
+            return
         can_trade, reason = self.risk_manager.can_take_trade()
         if not can_trade:
             console.print(f"[yellow]Trade Skipped: {reason}[/yellow]")
             return
 
-        # 4. Evaluate Technical + ML Confluence (Primary Core Strategy)
-        adx_val = float(latest_bar.get('ADX', 0.0))
-        vwap = float(latest_bar['VWAP'])
-        rsi_val = float(latest_bar.get('RSI', 50.0))
-        supertrend_dir = latest_bar['SuperTrend_Dir']
-
-        signal = None
-        if spot_close >= vwap and supertrend_dir == 1 and bull_prob >= self.classifier.confidence_threshold:
-            if adx_val < STRATEGY.adx_threshold:
-                console.print(f"[dim]Bullish 5m signal skipped: ADX {adx_val:.1f} < {STRATEGY.adx_threshold:.1f} (sideways/chop).[/dim]")
-            elif rsi_val > STRATEGY.rsi_entry_max:
-                console.print(f"[dim]Bullish 5m signal skipped: RSI {rsi_val:.1f} > {STRATEGY.rsi_entry_max:.1f} (overbought exhaustion).[/dim]")
-            else:
-                signal = "BUY_CE"
-        elif spot_close <= vwap and supertrend_dir == -1 and bear_prob >= self.classifier.confidence_threshold:
-            if adx_val < STRATEGY.adx_threshold:
-                console.print(f"[dim]Bearish 5m signal skipped: ADX {adx_val:.1f} < {STRATEGY.adx_threshold:.1f} (sideways/chop).[/dim]")
-            elif rsi_val < STRATEGY.rsi_entry_min:
-                console.print(f"[dim]Bearish 5m signal skipped: RSI {rsi_val:.1f} < {STRATEGY.rsi_entry_min:.1f} (oversold exhaustion).[/dim]")
-            else:
-                signal = "BUY_PE"
+        # 4. Evaluate Primary Strategy (ORB Momentum Pro)
+        primary_res = evaluate_unified_signal(
+            bar=latest_bar,
+            prev_bar=prev_bar,
+            now_time=now_dt.time(),
+            intraday_1h_ref=ref_1h,
+        )
+        signal = primary_res[0] if primary_res else None
+        primary_conf = primary_res[1] if primary_res else max(bull_prob, bear_prob)
+        if primary_res:
+            console.print(f"[bold cyan][Strategy] {primary_res[2]} signal: {signal}[/bold cyan]")
 
         if signal:
             # Verify live spot anchor so entry_spot/SL cannot diverge from real-time feed
@@ -552,10 +559,11 @@ class LiveMarketRunner:
 
             advisory = self.analyst.analyze_setup(
                 current_candle=candle_dict,
-                ml_prediction={"signal": signal, "confidence": max(bull_prob, bear_prob)},
+                ml_prediction={"signal": signal, "confidence": primary_conf},
                 iv=STRATEGY.default_iv,
                 dte_days=dte,
-                broker=self.broker
+                broker=self.broker,
+                tp_rr=STRATEGY.min_risk_reward,
             )
 
             if advisory:
@@ -703,6 +711,8 @@ class LiveMarketRunner:
             if sl_hit_by_ltp or sl_hit_by_spot:
                 exit_triggered = True
                 was_trailed = trade.get('sl_trailed', False)
+                if not was_trailed:
+                    self.last_sl_time = datetime.now()
                 trigger_src = f"Option LTP ₹{opt_ltp:.1f}" if sl_hit_by_ltp else f"Spot {trade['spot_sl']:.1f}"
                 exit_reason = "Stop Loss Hit (Trailed to Breakeven)" if was_trailed else f"Hard Stop Loss Hit ({trigger_src})"
                 exit_premium_used = trade['entry_premium'] if was_trailed else trade['sl_premium']
