@@ -59,7 +59,7 @@ class StrategyConfig:
     supertrend_period: int = 10
     supertrend_multiplier: float = 2.5
     adx_period: int = 14
-    adx_threshold: float = 22.0        # Strong & rising trend momentum threshold
+    adx_threshold: float = 18.0        # Rising trend momentum threshold (avoids breakout/1h-cap dead zone)
     bb_period: int = 20
     bb_std: float = 2.0
     orb_minutes: int = 15              # Opening range breakout duration

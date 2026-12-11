@@ -3,12 +3,12 @@ Unified Intraday Strategy Engine for NIFTY 50 Options (`ORB Momentum Pro`).
 Single source of truth shared identically by backtesting, live scanning, and paper tracking.
 
 Rules:
-- Trend Alignment: Close vs VWAP, 5m SuperTrend, EMA_9 vs EMA_21, RSI >= 52 CE / <= 48 PE.
-- Opening Range Breakout + Rising Momentum: `orb_pos == +1/-1`, `ADX >= 22.0` & rising (`ADX > prev_ADX`).
+- Trend Alignment: Close vs VWAP, 5m SuperTrend, EMA_9 vs EMA_21, RSI 52-74 CE / 26-48 PE.
+- Opening Range Breakout + Rising Momentum: `orb_pos == +1/-1`, `ADX >= 18.0` & rising (`ADX > prev_ADX`).
 - Anti-Exhaustion & Candle Confirmation: Entry bar must close in trend direction & beat prev_close,
   and same-day 1-hour Spot move must stay within +/-4.0 * ATR (prevents chasing exhausted 2h tops).
-- Discipline: 09:25-14:30 IST window, 1 open position per contract (other contracts allowed),
-  unlimited winning trades/day, 2-loss daily safety stop, 10-min post-SL cooldown.
+- Discipline: 09:25-14:30 IST window, 1 open position per direction (CE / PE, opposite side allowed),
+  unlimited winning trades/day, 2-loss daily safety stop, 10-min post-exit same-side & post-SL cooldowns.
 """
 from datetime import time as dtime
 from typing import Optional, Tuple
@@ -81,10 +81,10 @@ def evaluate_unified_signal(
     bull_bar = spot > open_p and spot > prev_close
     bear_bar = spot < open_p and spot < prev_close
 
-    if orb_pos > 0 and spot > vwap and st5 == 1 and ema9 > ema21 and bull_bar and rsi >= 52.0 and move_1h_atr <= 4.0:
+    if orb_pos > 0 and spot > vwap and st5 == 1 and ema9 > ema21 and bull_bar and 52.0 <= rsi <= 74.0 and move_1h_atr <= 4.0:
         return "BUY_CE", 0.72, "ORB Momentum Pro"
 
-    if orb_pos < 0 and spot < vwap and st5 == -1 and ema9 < ema21 and bear_bar and rsi <= 48.0 and move_1h_atr >= -4.0:
+    if orb_pos < 0 and spot < vwap and st5 == -1 and ema9 < ema21 and bear_bar and 26.0 <= rsi <= 48.0 and move_1h_atr >= -4.0:
         return "BUY_PE", 0.72, "ORB Momentum Pro"
 
     return None

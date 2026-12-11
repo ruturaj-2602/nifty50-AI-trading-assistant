@@ -21,7 +21,6 @@ from ai.analyst import AIAnalyst
 from brokers.base_broker import BaseBroker, PaperBroker
 from brokers.angelone_adapter import AngelOneBroker
 from ui.cli_view import display_signal_card, console
-from live.strategy_arena import StrategyArena, compute_closed_15m_supertrend
 from live.notifier import (
     format_telegram_alert,
     format_target1_alert,
@@ -76,19 +75,33 @@ class LiveMarketRunner:
         self.today_synced = False
         from core.trade_journal import TradeJournal
         self.journal = TradeJournal()
-        self.arena = StrategyArena()
         self.eod_report_sent = False
         self._cached_expiry_for_date = None
         self._cached_expiry_date = None
         self.last_sl_time: Optional[datetime] = None
+        self.last_exit_time_by_side: Dict[str, Optional[datetime]] = {"CE": None, "PE": None}
 
         self.risk_manager.reset_daily_metrics_if_new_day(datetime.now().date())
 
-        # Restore today's journal state: replay CLOSED PnL into RiskManager and track OPEN trades
+        # Restore today's journal state: replay CLOSED PnL/cooldowns into RiskManager and track OPEN trades
+        today_date = datetime.now().date()
         for t in self.journal.trades:
             status = t.get("status")
             if status == "CLOSED":
                 self.risk_manager.update_capital(float(t.get("net_pnl", 0.0)))
+                exit_str = t.get("exit_time")
+                opt_t = t.get("option_type")
+                if exit_str and opt_t in self.last_exit_time_by_side:
+                    try:
+                        exit_dt = datetime.combine(today_date, datetime.strptime(exit_str, "%H:%M:%S").time())
+                        prev_ex = self.last_exit_time_by_side[opt_t]
+                        if prev_ex is None or exit_dt > prev_ex:
+                            self.last_exit_time_by_side[opt_t] = exit_dt
+                        reason_str = str(t.get("exit_reason") or "")
+                        if "Hard Stop Loss" in reason_str and (self.last_sl_time is None or exit_dt > self.last_sl_time):
+                            self.last_sl_time = exit_dt
+                    except ValueError:
+                        pass
             elif status == "OPEN":
                 contract = t.get("contract")
                 if contract:
@@ -251,8 +264,12 @@ class LiveMarketRunner:
             from data.synthetic import generate_realistic_nifty_intraday
             return generate_realistic_nifty_intraday(days=5, interval_mins=5)
 
+    def _has_active_side(self, option_type: str) -> bool:
+        """Enforces max 1 open position per direction (CE or PE); opposite side remains allowed."""
+        return any(t.get("option_type") == option_type for t in self.active_trades.values())
+
     def _is_contract_active(self, contract: str = "", strike: int = 0, option_type: str = "") -> bool:
-        """Enforces 1 open position per contract while allowing opportunities in other contracts."""
+        """Enforces 1 open position per contract while allowing opportunities in opposite direction."""
         if contract and contract in self.active_trades:
             return True
         return any(
@@ -279,17 +296,12 @@ class LiveMarketRunner:
         return ""
 
     def _fetch_live_option_ltps(self) -> Dict[str, float]:
-        """Fetches live NFO option LTPs for all active trades, Target-2 trackers, and Strategy Arena shadow trades."""
+        """Fetches live NFO option LTPs for all active trades and Target-2 trackers."""
         ltps: Dict[str, float] = {}
         if not (isinstance(self.broker, AngelOneBroker) and self.broker.is_connected):
             return ltps
 
-        all_trackers = (
-            list(self.active_trades.items())
-            + list(self.shadow_targets.items())
-            + [(t["contract"], t) for t in self.arena.get_open_trackers() if t.get("contract")]
-        )
-        for contract_key, tracker in all_trackers:
+        for contract_key, tracker in list(self.active_trades.items()) + list(self.shadow_targets.items()):
             if contract_key in ltps:
                 continue
             token = self._get_option_token(tracker)
@@ -359,15 +371,6 @@ class LiveMarketRunner:
                     self.shadow_targets.pop(contract_key, None)
                 elif self.is_square_off_time() or spot_reverted:
                     self.shadow_targets.pop(contract_key, None)
-
-        arena_exits = self.arena.on_tick(
-            current_bar=current_bar,
-            live_spot=live_spot,
-            option_ltps=option_ltps,
-            is_square_off=self.is_square_off_time(),
-        )
-        for msg in arena_exits:
-            console.print(f"[dim][Arena Exit] {msg}[/dim]")
 
     def _get_nearest_expiry_date(self, ref_date, spot: float = 25000.0):
         """Resolves the nearest weekly NIFTY option expiry date from NFO instrument master."""
@@ -446,8 +449,8 @@ class LiveMarketRunner:
 
         console.print(f"[dim][{datetime.now().strftime('%H:%M:%S')}] New 5m Bar ({candle_time.strftime('%H:%M')}): ₹{latest_bar['Close']:,.1f} (VWAP: ₹{latest_bar['VWAP']:,.1f})[/dim]")
 
-        # 1. Manage all currently active trades, Target-2 trackers, and Strategy Arena shadow trades
-        if is_fresh_candle and (self.active_trades or self.shadow_targets or self.arena.get_open_trackers()):
+        # 1. Manage all currently active trades and Target-2 trackers (only against fresh live bars)
+        if is_fresh_candle and (self.active_trades or self.shadow_targets):
             option_ltps = self._fetch_live_option_ltps()
             self._manage_all_active_trades(current_bar=latest_bar, option_ltps=option_ltps)
 
@@ -468,39 +471,15 @@ class LiveMarketRunner:
 
         spot_close = float(latest_bar['Close'])
         expiry_date = self._get_nearest_expiry_date(now_dt.date(), spot=spot_close)
-        is_zero_dte = (expiry_date == now_dt.date())
         days_to_expiry = max((expiry_date - now_dt.date()).days, 0)
         dte = max(days_to_expiry * 0.4 + 0.1, 0.15)
-
-        pred = self.classifier.predict(latest_bar)
-        bull_prob = pred['bull_prob']
-        bear_prob = pred['bear_prob']
-
-        # Parallel shadow evaluation (Unified PB+ORB + benchmark tracks; no extra real orders/alerts)
-        st_15m = compute_closed_15m_supertrend(df_ind.loc[:candle_time], now_dt)
-        arena_logs = self.arena.on_bar(
-            bar=latest_bar,
-            now_dt=now_dt,
-            bull_prob=bull_prob,
-            bear_prob=bear_prob,
-            st_15m=st_15m,
-            is_zero_dte=is_zero_dte,
-            dte_days=dte,
-            entry_spot=spot_close,
-            analyst=self.analyst,
-            broker=self.broker,
-            prev_bar=prev_bar,
-            intraday_1h_ref=ref_1h,
-        )
-        for msg in arena_logs:
-            console.print(f"[dim][Arena Entry] {msg}[/dim]")
 
         # Cooldown guard (10 min after a Stop Loss); per-contract lock allows concurrent trades in other contracts
         if self.last_sl_time is not None and (now_dt.replace(tzinfo=None) - self.last_sl_time).total_seconds() < 600:
             console.print("[dim]Entry skipped: 10-min post-Stop-Loss cooldown active.[/dim]")
             return
 
-        # 3. Check Risk Manager Circuit Breakers & Daily Trade Cap
+        # 3. Check Risk Manager Circuit Breakers & Daily Trade/Loss Caps
         if RISK.max_trades_per_day is not None and RISK.max_trades_per_day > 0 and len(self.journal.trades) >= RISK.max_trades_per_day:
             console.print(f"[yellow]Trade Skipped: Max daily trade limit ({RISK.max_trades_per_day}) reached.[/yellow]")
             return
@@ -509,7 +488,7 @@ class LiveMarketRunner:
             console.print(f"[yellow]Trade Skipped: {reason}[/yellow]")
             return
 
-        # 4. Evaluate Primary Strategy (ORB Momentum Pro)
+        # 4. Evaluate Unified Strategy (ORB Momentum Pro)
         primary_res = evaluate_unified_signal(
             bar=latest_bar,
             prev_bar=prev_bar,
@@ -517,11 +496,20 @@ class LiveMarketRunner:
             intraday_1h_ref=ref_1h,
         )
         signal = primary_res[0] if primary_res else None
-        primary_conf = primary_res[1] if primary_res else max(bull_prob, bear_prob)
+        primary_conf = primary_res[1] if primary_res else 0.0
         if primary_res:
             console.print(f"[bold cyan][Strategy] {primary_res[2]} signal: {signal}[/bold cyan]")
 
         if signal:
+            option_type = "CE" if signal == "BUY_CE" else "PE"
+            if self._has_active_side(option_type):
+                console.print(f"[dim]Signal skipped: Already holding an active {option_type} position (1 open per direction).[/dim]")
+                return
+            last_side_exit = self.last_exit_time_by_side.get(option_type)
+            if last_side_exit is not None and (now_dt.replace(tzinfo=None) - last_side_exit).total_seconds() < 600:
+                console.print(f"[dim]Signal skipped: 10-min same-side post-exit cooldown active for {option_type}.[/dim]")
+                return
+
             # Verify live spot anchor so entry_spot/SL cannot diverge from real-time feed
             entry_spot = spot_close
             if isinstance(self.broker, AngelOneBroker) and self.broker.is_connected:
@@ -542,15 +530,14 @@ class LiveMarketRunner:
                 except Exception:
                     pass
 
-            option_type = "CE" if signal == "BUY_CE" else "PE"
             candidate_strike = self.analyst.bs_engine.select_strike(
                 spot=entry_spot,
                 option_type=option_type,
                 selection_mode=STRATEGY.strike_selection,
                 strike_gap=MARKET.strike_gap
             )
-            if self._is_contract_active(strike=candidate_strike, option_type=option_type):
-                console.print(f"[dim]Signal skipped: NIFTY {candidate_strike} {option_type} already has an active trade.[/dim]")
+            if self._has_active_side(option_type) or self._is_contract_active(strike=candidate_strike, option_type=option_type):
+                console.print(f"[dim]Signal skipped: NIFTY {candidate_strike} {option_type} blocked by active {option_type} position.[/dim]")
                 return
 
             candle_dict = latest_bar.to_dict()
@@ -567,12 +554,12 @@ class LiveMarketRunner:
             )
 
             if advisory:
-                if self._is_contract_active(
+                if self._has_active_side(advisory['option_type']) or self._is_contract_active(
                     contract=advisory['contract'],
                     strike=advisory['strike'],
                     option_type=advisory['option_type']
                 ):
-                    console.print(f"[dim]Signal skipped: {advisory['contract']} already has an active trade.[/dim]")
+                    console.print(f"[dim]Signal skipped: {advisory['contract']} blocked by active {advisory['option_type']} position.[/dim]")
                     return
 
                 # Check position sizing
@@ -752,6 +739,9 @@ class LiveMarketRunner:
 
         # Execute Exit if triggered
         if exit_triggered:
+            opt_side = trade.get('option_type')
+            if opt_side in self.last_exit_time_by_side:
+                self.last_exit_time_by_side[opt_side] = datetime.now()
             console.print(f"[bold red]🔔 EXIT TRIGGERED ({trade['contract']}): {exit_reason}[/bold red]")
             closed_net_pnl = None
             if trade.get('journal_id'):
@@ -775,39 +765,31 @@ class LiveMarketRunner:
         return exit_triggered
 
     def send_and_save_eod_summary(self) -> str:
-        """Generates, prints, persists to disk, and sends the EOD summary & Strategy Arena comparison."""
+        """Generates, prints, persists to disk, and sends the EOD summary report."""
         summary = self.journal.get_eod_summary()
         from live.notifier import format_eod_summary_alert, send_telegram_alert, send_whatsapp_alert
         
-        # 1. Format Primary EOD + Multi-Strategy Arena Leaderboard
         eod_msg = format_eod_summary_alert(summary)
-        comp_path = self.arena.save_comparison_report()
-        arena_report = self.arena.format_comparison_report()
-        full_eod_msg = f"{eod_msg}\n\n{arena_report}"
         
-        # 2. Print to Console
         console.print("\n[bold cyan]═══════════════════ END OF DAY PERFORMANCE REPORT ═══════════════════[/bold cyan]")
-        console.print(full_eod_msg)
+        console.print(eod_msg)
         console.print("[bold cyan]═════════════════════════════════════════════════════════════════════[/bold cyan]\n")
         
-        # 3. Save persistent copies to disk
         reports_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "reports")
         os.makedirs(reports_dir, exist_ok=True)
         txt_path = os.path.join(reports_dir, f"daily_summary_{summary['date']}.txt")
         try:
             with open(txt_path, "w", encoding="utf-8") as f:
-                f.write(full_eod_msg)
+                f.write(eod_msg)
             console.print(f"[bold green]✓ Saved persistent EOD report copy to:[/] [cyan]{txt_path}[/cyan]")
-            console.print(f"[bold green]✓ Saved Multi-Strategy comparison report to:[/] [cyan]{comp_path}[/cyan]")
         except Exception as e:
             console.print(f"[yellow]Could not save EOD text copy: {e}[/yellow]")
             
-        # 4. Dispatch to Telegram and WhatsApp
-        if send_telegram_alert(full_eod_msg):
+        if send_telegram_alert(eod_msg):
             console.print("[bold green]✓ EOD Summary Report dispatched to Telegram![/bold green]")
-        if send_whatsapp_alert(full_eod_msg):
+        if send_whatsapp_alert(eod_msg):
             console.print("[bold green]✓ EOD Summary Report dispatched to WhatsApp![/bold green]")
-        return full_eod_msg
+        return eod_msg
 
     def start_loop(self):
         """Main live loop polling candles every interval."""
@@ -820,7 +802,7 @@ class LiveMarketRunner:
                 # EOD Report Trigger & Clean Auto-Shutdown (at or after 15:30 IST)
                 now_t = datetime.now().time()
                 if now_t >= dtime(15, 30):
-                    if self.active_trades or self.arena.get_open_trackers():
+                    if self.active_trades:
                         option_ltps = self._fetch_live_option_ltps()
                         self._manage_all_active_trades(option_ltps=option_ltps)
                     if not self.eod_report_sent:
@@ -830,7 +812,7 @@ class LiveMarketRunner:
                     break
 
                 # Real-time position & Target-2 info tracking between 5m bars using lightweight Spot + Option LTP
-                if (self.active_trades or self.shadow_targets or self.arena.get_open_trackers()) and isinstance(self.broker, AngelOneBroker) and self.broker.is_connected:
+                if (self.active_trades or self.shadow_targets) and isinstance(self.broker, AngelOneBroker) and self.broker.is_connected:
                     try:
                         spot_ltp = self.broker.get_ltp("Nifty 50", "99926000", "NSE")
                         spot_arg = spot_ltp if spot_ltp > 0 else None

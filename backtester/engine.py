@@ -58,7 +58,8 @@ class BacktestEngine:
     def run(self, df: pd.DataFrame, train_ratio: float = 0.0) -> pd.DataFrame:
         """
         Runs conservative event-driven backtest of the Unified PB+ORB strategy
-        (SL-first intrabar ordering, 1 open position per contract, unlimited daily trades, 10-min SL cooldown).
+        (SL-first intrabar ordering, 1 open position per CE/PE side, unlimited daily trades,
+        10-min post-SL & same-side post-exit cooldowns).
         """
         print("[Backtester] Preparing indicators and feature pipeline...")
         df_ind = add_all_indicators(df)
@@ -70,6 +71,7 @@ class BacktestEngine:
         active_trades: List[Dict[str, Any]] = []
         trade_id_counter = 1
         last_sl_bar = -99
+        last_exit_bar_by_side: Dict[str, int] = {"CE": -99, "PE": -99}
 
         dates = test_df.index.date
         for idx in range(len(test_df)):
@@ -118,6 +120,7 @@ class BacktestEngine:
                     spot_exit = spot_close
 
                 if exit_triggered:
+                    last_exit_bar_by_side[tr['option_type']] = idx
                     exit_greeks = self.bs_engine.calculate_greeks(
                         spot=spot_exit,
                         strike=tr['strike'],
@@ -177,14 +180,16 @@ class BacktestEngine:
                     spot_close = float(row['Close'])
                     atr = float(row['ATR'])
                     option_type = "CE" if signal == "BUY_CE" else "PE"
+                    if (idx - last_exit_bar_by_side[option_type]) <= 2:
+                        continue
+                    if any(tr['option_type'] == option_type for tr in active_trades):
+                        continue
                     strike = self.bs_engine.select_strike(
                         spot=spot_close,
                         option_type=option_type,
                         selection_mode=STRATEGY.strike_selection,
                         strike_gap=MARKET.strike_gap
                     )
-                    if any(tr['strike'] == strike and tr['option_type'] == option_type for tr in active_trades):
-                        continue
                     sl_pts, tp_pts = compute_spot_sl_tp(atr, rr=STRATEGY.min_risk_reward)
                     spot_sl = spot_close - sl_pts if option_type == "CE" else spot_close + sl_pts
                     spot_tp1 = spot_close + tp_pts if option_type == "CE" else spot_close - tp_pts
